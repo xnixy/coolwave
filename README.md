@@ -41,6 +41,30 @@ curl -fsSL https://raw.githubusercontent.com/xnixy/coolwave/main/uninstall.sh | 
 
 `ffmpeg` is needed for photos and videos on the pump screen.
 
+## Control from other programs
+
+While Coolwave runs it listens on `$XDG_RUNTIME_DIR/coolwave/control.sock` (only your user can
+open it), and `coolwave ctl` sends it one command. It exits at once with a non-zero status when
+Coolwave is not running.
+
+```sh
+coolwave ctl state still|stir|swell|spill|off
+coolwave ctl pump text "build finished"
+coolwave ctl pump image /home/me/pictures/cat.png
+coolwave ctl pump clear
+coolwave ctl status
+```
+
+- `state` puts a look over your lighting on every device, in sync, without touching your saved
+  settings: `still` is cool white at 10%, `stir` slow teal breathing, `swell` steady amber,
+  `spill` one red ripple and then dim red. `off` gives your own lighting back.
+- `pump text` and `pump image` cover the pump screen with a line of text or a picture. Your own
+  picture, clip or dashboard keeps its place underneath and comes back with `pump clear`.
+- `status` prints one JSON line with the current state and whether the devices are connected.
+
+Every command answers with one line, `ok` or `error: ...`. A program can also write the same
+lines to the socket itself, for example `echo "state swell" | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/coolwave/control.sock`.
+
 ## Windows
 
 Coolwave also builds for Windows 10 and 11. The window there is native WinUI 3, through
