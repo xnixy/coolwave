@@ -10,6 +10,11 @@ mod winui;
 
 #[cfg(not(windows))]
 fn main() -> std::process::ExitCode {
+    // `coolwave ctl ...` talks to the running app and never starts a window.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("ctl") {
+        return control::client::run(args.collect());
+    }
     let code = linux::run();
     std::process::ExitCode::from(code.get())
 }

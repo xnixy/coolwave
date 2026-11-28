@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 coolwave-core = { version = "0.1.0", path = "../coolwave-core" }
 coolwave-pump = { version = "0.1.0", path = "../coolwave-pump" }
+serde_json = "1"
 toml = "1.1.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
