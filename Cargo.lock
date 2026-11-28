@@ -353,6 +353,7 @@ dependencies = [
  "ksni",
  "libadwaita",
  "serde",
+ "serde_json",
  "toml",
  "windows-reactor",
  "windows-reactor-setup",
