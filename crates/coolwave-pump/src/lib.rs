@@ -6,6 +6,7 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 mod edit;
 mod engine;
+mod worker;
 mod firmware;
 mod frame;
 mod gpu;
