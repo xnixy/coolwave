@@ -1,7 +1,9 @@
 //! The control socket: other programs (the desktop shell) steer the lighting and the pump
 //! screen of the running app through it. The `coolwave ctl` command is its client.
 
+pub mod client;
 pub mod protocol;
+pub mod server;
 
 use std::io;
 use std::path::PathBuf;
