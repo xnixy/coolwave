@@ -2,13 +2,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
+mod control;
+#[cfg(not(windows))]
 mod linux;
 #[cfg(windows)]
 mod winui;
 
 #[cfg(not(windows))]
-fn main() -> gtk::glib::ExitCode {
-    linux::run()
+fn main() -> std::process::ExitCode {
+    let code = linux::run();
+    std::process::ExitCode::from(code.get())
 }
 
 #[cfg(windows)]
