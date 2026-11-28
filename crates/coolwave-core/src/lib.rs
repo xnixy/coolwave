@@ -1,5 +1,6 @@
 //! Coolwave hardware layer: lighting and cooling drivers.
 
+pub mod attention;
 pub mod aura;
 pub mod color;
 pub mod effects;
