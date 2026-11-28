@@ -3,6 +3,7 @@
 //! fans or GPU). All threads share one clock and config, so effects stay in sync.
 
 use crate::aura::Aura;
+use crate::attention::{Attention, Override};
 use crate::color::Rgb;
 use crate::effects::{self, Effect, Params};
 use crate::ene::Ene;
@@ -111,6 +112,10 @@ pub struct Config {
     /// Temporary "identify" blink (not saved).
     #[serde(skip)]
     pub identify: Option<(Identify, Instant)>,
+    /// An attention state over the saved lighting (not saved). While it is set, the
+    /// effect, colors, per-fan colors and GPU animation above are left alone but not shown.
+    #[serde(skip)]
+    pub attention: Option<Override>,
 }
 
 impl Default for Config {
@@ -126,6 +131,7 @@ impl Default for Config {
             gpu_hardware: None,
             eurux_fans: vec![FanControl::Default; crate::eurux::PORTS],
             identify: None,
+            attention: None,
         }
     }
 }
@@ -215,6 +221,11 @@ impl Engine {
         self.shared.lock().unwrap().config.clone()
     }
 
+    /// A handle other threads can hold to steer the lighting and read how it is doing.
+    pub fn control(&self) -> Control {
+        Control { shared: self.shared.clone(), clock: self.clock, status: self.status.clone() }
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -231,6 +242,38 @@ impl Drop for Engine {
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
+    }
+}
+
+/// What other threads may do to a running engine: set an attention state and read the status.
+/// Each call takes the engine's lock for a moment and the device threads pick the change up
+/// on their next frame, so nothing waits on a frame.
+#[derive(Clone)]
+pub struct Control {
+    shared: Arc<Mutex<Shared>>,
+    clock: Instant,
+    status: Arc<Mutex<Status>>,
+}
+
+impl Control {
+    /// Shows `attention` over the saved lighting, or `None` to give the saved lighting back.
+    /// Asking for the state that is already showing changes nothing, so a ripple is not restarted.
+    pub fn set_attention(&self, attention: Option<Attention>) {
+        let since = self.clock.elapsed().as_secs_f32();
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if s.config.attention.map(|o| o.attention) == attention {
+            return;
+        }
+        s.config.attention = attention.map(|attention| Override { attention, since });
+        s.generation += 1;
+    }
+
+    pub fn attention(&self) -> Option<Attention> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).config.attention.map(|o| o.attention)
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -252,15 +295,19 @@ pub struct EffectView {
 impl EffectView {
     /// The effect at this moment, or `None` while the lights are off.
     pub fn frame(&self) -> Option<EffectFrame> {
-        let (mut params, cpu_temp) = {
+        let mut t = self.clock.elapsed().as_secs_f32();
+        let (mut params, cpu_temp, attention) = {
             let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (s.config.params, s.cpu_temp)
+            (s.config.params, s.cpu_temp, s.config.attention)
         };
+        params.cpu_temp = cpu_temp;
+        if let Some(over) = attention {
+            (params, t) = over.resolve(&params, t);
+        }
         if params.effect == Effect::Off {
             return None;
         }
-        params.cpu_temp = cpu_temp;
-        Some(EffectFrame { params, t: self.clock.elapsed().as_secs_f32() })
+        Some(EffectFrame { params, t })
     }
 }
 
@@ -392,7 +439,7 @@ fn run_device<D: Device>(ctx: Ctx, mut dev: D) {
     let mut fps_win = (Instant::now(), 0u32);
 
     while !ctx.stop.load(Ordering::Relaxed) {
-        let (cfg, generation, cpu_temp, leds) = {
+        let (mut cfg, generation, cpu_temp, leds) = {
             let s = ctx.shared.lock().unwrap();
             (s.config.clone(), s.generation, s.cpu_temp, s.leds)
         };
@@ -435,14 +482,24 @@ fn run_device<D: Device>(ctx: Ctx, mut dev: D) {
             ctx.shared.lock().unwrap().leds[D::SLOT] = my_leds;
         }
         let identifying = cfg.identify.is_some_and(|(_, until)| Instant::now() < until + Duration::from_millis(200));
-        let animated = !cfg.params.effect.is_static() || identifying;
+        let now = ctx.clock.elapsed().as_secs_f32();
+        let mut params = cfg.params;
+        params.cpu_temp = cpu_temp;
+        let mut effect_t = now;
+        let mut changing = false;
+        if let Some(over) = cfg.attention {
+            (params, effect_t) = over.resolve(&params, now);
+            changing = over.changing(now);
+            // An attention state replaces everything the user chose for the colors.
+            cfg.eurux_custom = None;
+            cfg.gpu_hardware = None;
+        }
+        let animated = !params.effect.is_static() || identifying || changing;
         if animated || generation != last_gen || last_push.elapsed() >= STATIC_REFRESH {
-            let mut params = cfg.params;
-            params.cpu_temp = cpu_temp;
             let frame = Frame {
                 cfg: &cfg,
                 params,
-                t: ctx.clock.elapsed().as_secs_f32(),
+                t: effect_t,
                 offset: leds[..D::SLOT].iter().sum(),
                 total: leds.iter().sum(),
             };
@@ -787,7 +844,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{curve_duty, Config, Effect, Engine};
+    use super::{curve_duty, Attention, Config, Effect, Engine};
 
     #[test]
     fn effect_view_follows_the_config() {
@@ -802,6 +859,32 @@ mod tests {
         assert!(view.frame().expect("lights are on").animated());
         engine.update(|c| c.params.effect = Effect::Off);
         assert!(view.frame().is_none());
+    }
+
+    #[test]
+    fn attention_covers_the_saved_effect_without_changing_it() {
+        let mut config = Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, ..Config::default() };
+        config.params.effect = Effect::Fire;
+        let engine = Engine::start(Vec::new(), config);
+        let control = engine.control();
+        let view = engine.effect_view();
+        control.set_attention(Some(Attention::Still));
+        assert_eq!(control.attention(), Some(Attention::Still));
+        assert_eq!(engine.config().params.effect, Effect::Fire);
+        assert!(!view.frame().expect("lights are on").animated());
+        control.set_attention(None);
+        assert_eq!(control.attention(), None);
+        assert!(view.frame().expect("lights are on").animated());
+    }
+
+    #[test]
+    fn asking_for_the_current_state_again_does_nothing() {
+        let engine = Engine::start(Vec::new(), Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, ..Config::default() });
+        let control = engine.control();
+        control.set_attention(Some(Attention::Spill));
+        let first = engine.config().attention;
+        control.set_attention(Some(Attention::Spill));
+        assert_eq!(engine.config().attention, first);
     }
 
     #[test]
