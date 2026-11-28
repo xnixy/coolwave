@@ -5,6 +5,8 @@
 // The widget editor's rules; only the WinUI page edits layouts this way.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod edit;
+/// Lines and pictures that cover the pump screen, for other programs.
+pub mod cover;
 mod engine;
 mod worker;
 mod firmware;

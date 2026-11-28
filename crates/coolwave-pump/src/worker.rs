@@ -7,7 +7,7 @@ use crate::session::{Panel, Setting};
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,8 @@ pub(crate) enum Request {
     Locked(bool),
     /// Install a checked firmware package. The pump restarts afterwards.
     Firmware(Vec<u8>, Sender<Result<()>>),
+    /// Put this picture over whatever is playing (`Some`), or take it away (`None`).
+    Cover(Option<Arc<Vec<u8>>>),
 }
 
 #[derive(Clone)]
@@ -39,6 +41,15 @@ pub struct Snapshot {
     pub free_space: String,
     pub screen_on: bool,
     pub display_in_sleep: bool,
+}
+
+/// The running worker's queue, for code that has no handle to the window (the control socket).
+static LIVE: Mutex<Option<Sender<Request>>> = Mutex::new(None);
+
+/// Hands a request to the worker that is running now. False when none is.
+pub(crate) fn send_live(request: Request) -> bool {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.as_ref().is_some_and(|tx| tx.send(request).is_ok())
 }
 
 #[derive(Clone)]
@@ -57,6 +68,7 @@ impl Worker {
         let flag = Arc::clone(&cancel);
         let pace = Arc::clone(&speed);
         thread::spawn(move || worker_loop(rx, flag, pace, stats));
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
         Self { tx, cancel, speed }
     }
 
@@ -94,6 +106,8 @@ struct Playing {
     paused: bool,
     /// Send the stats dashboard in place of the frame.
     dashboard: bool,
+    /// Made only to carry a cover picture, so taking the cover away leaves nothing playing.
+    cover_only: bool,
 }
 
 /// The panel drops a live picture about a second after the frames stop.
@@ -111,6 +125,7 @@ fn hold_of(jpeg: Vec<u8>) -> Playing {
         hold: true,
         paused: false,
         dashboard: false,
+        cover_only: false,
     }
 }
 
@@ -129,6 +144,7 @@ fn dashboard_hold() -> Playing {
         hold: true,
         paused: false,
         dashboard: true,
+        cover_only: false,
     }
 }
 
@@ -145,8 +161,8 @@ fn last_sent_index(next_index: usize, len: usize, delivered: bool) -> Option<usi
 }
 
 fn hold_last(play: Playing) -> Option<Playing> {
-    // The dashboard is already a held picture.
-    if play.dashboard {
+    // The dashboard is already a held picture, and a cover has no picture of its own.
+    if play.dashboard || play.cover_only {
         return Some(play);
     }
     let index = last_sent_index(play.index, play.frames.len(), play.delivered)?;
@@ -183,6 +199,9 @@ fn worker_loop(
     let mut panel = open_panel();
     let mut playing: Option<Playing> = None;
     let mut composer = Composer::default();
+    // Set by `Request::Cover`. It is sent in place of every frame, so the picture or clip
+    // underneath keeps its place and is back as soon as the cover goes.
+    let mut cover: Option<Arc<Vec<u8>>> = None;
     loop {
         let wait = match &playing {
             Some(play) if play.paused => Duration::from_secs(3600),
@@ -215,6 +234,7 @@ fn worker_loop(
                         hold: false,
                         paused: false,
                         dashboard: false,
+                        cover_only: false,
                     });
                     cancel.store(false, Ordering::Relaxed);
                 }
@@ -238,6 +258,24 @@ fn worker_loop(
                 Request::Dashboard => {
                     cancel.store(false, Ordering::Relaxed);
                     playing = Some(dashboard_hold());
+                }
+                Request::Cover(picture) => {
+                    cover = picture;
+                    if cover.is_some() && playing.is_none() {
+                        playing = Some(Playing {
+                            cover_only: true,
+                            delivered: false,
+                            ..hold_of(Vec::new())
+                        });
+                    }
+                    if cover.is_none() && playing.as_ref().is_some_and(|play| play.cover_only) {
+                        playing = None;
+                    }
+                    // Draw the change now, not at the next frame.
+                    if let Some(play) = playing.as_mut() {
+                        play.prepared = false;
+                        play.next_at = Instant::now();
+                    }
                 }
                 Request::Locked(locked) => {
                     if panel.is_none() {
@@ -359,8 +397,12 @@ fn worker_loop(
         let result = {
             let panel = panel.as_mut().expect("panel is open");
             let play = playing.as_ref().expect("clip is loaded");
-            let base = &play.frames[index];
-            let composed = composer.frame(&stats, base, play.dashboard);
+            let base = cover.as_deref().unwrap_or(&play.frames[index]);
+            let composed = if cover.is_some() {
+                None
+            } else {
+                composer.frame(&stats, base, play.dashboard)
+            };
             let jpeg = composed.as_deref().map_or(base.as_slice(), Vec::as_slice);
             if prepare {
                 panel.show_jpeg(jpeg, &|| cancel.load(Ordering::Relaxed))
@@ -408,7 +450,7 @@ fn worker_loop(
             let gap = Duration::from_millis(play.frame_ms);
             // A dashboard that plays a moving lighting effect changes faster than a held still.
             let gap = match stats.dashboard_frame() {
-                Some(frame) if play.dashboard => frame,
+                Some(frame) if play.dashboard && cover.is_none() => frame,
                 _ => gap,
             };
             let gap = if play.hold {
@@ -534,7 +576,11 @@ fn dispatch(panel: &mut Option<Panel>, request: Request) {
                 "the firmware was not handed to the pump"
             )));
         }
-        Request::Play(_, _) | Request::Stop | Request::Dashboard | Request::Locked(_) => {}
+        Request::Play(_, _)
+        | Request::Stop
+        | Request::Dashboard
+        | Request::Locked(_)
+        | Request::Cover(_) => {}
     }
 }
 
