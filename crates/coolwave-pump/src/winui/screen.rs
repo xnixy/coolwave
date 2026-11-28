@@ -97,7 +97,7 @@ impl PumpPage {
     fn pump_card(&self, pump: &PumpCore, context: &ViewContext<Self>) -> View {
         let core = &pump.core;
         let shot = core.snapshot.as_ref();
-        let read = |value: fn(&crate::engine::Snapshot) -> String| shot.map_or("-".to_string(), value);
+        let read = |value: fn(&crate::worker::Snapshot) -> String| shot.map_or("-".to_string(), value);
         let facts = [
             ("Model", "ROG Strix LC IV".to_string()),
             ("Serial", read(|shot| shot.serial.clone())),
