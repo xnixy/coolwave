@@ -6,6 +6,7 @@ mod desktop;
 mod lighting;
 mod tray;
 
+use crate::control;
 use adw::prelude::*;
 use coolwave_core::effects::Effect;
 use coolwave_core::engine::Engine;
@@ -28,6 +29,8 @@ struct AppState {
     pump: RefCell<Option<coolwave_pump::PumpPage>>,
     /// Effect to restore when lighting is switched back on from the tray.
     effect_before_off: RefCell<Effect>,
+    /// The control socket, open while the app runs.
+    control: RefCell<Option<control::server::Server>>,
 }
 
 thread_local! {
@@ -103,8 +106,14 @@ fn startup(app: &adw::Application) {
         tray: RefCell::new(None),
         window: RefCell::new(None),
         pump: RefCell::new(None),
+        control: RefCell::new(None),
     });
     STATE.with(|s| s.set(st.clone()).ok());
+
+    match control::server::start(st.engine.control()) {
+        Ok(server) => *st.control.borrow_mut() = Some(server),
+        Err(e) => eprintln!("coolwave: control socket is off: {e}"),
+    }
 
     let effect = st.engine.config().params.effect;
     *st.tray.borrow_mut() = tray::spawn(tray::CoolTray { icons: desktop::tray_pixmaps(), effect, lighting_on: effect != Effect::Off, on_command: on_tray });
@@ -155,6 +164,7 @@ fn startup(app: &adw::Application) {
             st.settings.borrow_mut().lighting = st.engine.config();
             let _ = st.settings.borrow().save();
             st._hold.borrow_mut().take();
+            st.control.borrow_mut().take();
             if let Some(h) = st.tray.borrow_mut().take() {
                 let _ = h.shutdown();
             }
