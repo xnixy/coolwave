@@ -20,6 +20,12 @@ const COARSE: usize = 2;
 /// The most threads one frame is split over.
 const MAX_THREADS: usize = 8;
 
+/// Every scene moves, even for Static and Gradient, whose LEDs hold still: a screen that never
+/// changes looks frozen, so those two drift slowly in their own colors.
+pub fn moves(effect: Effect) -> bool {
+    effect != Effect::Off
+}
+
 /// One frame of the effect's scene, at the screen's size.
 pub fn render(frame: &EffectFrame, size: Size) -> RgbaImage {
     let (width, height) = (size.w as usize, size.h as usize);
@@ -271,16 +277,28 @@ impl Scene {
     }
 
     /// The color lit from below, fading to dark at the top corners.
+    /// The LEDs hold one color. The screen keeps to that color but lets it live: the glow
+    /// wanders slowly, haze drifts through it, a band of light sweeps across every eight seconds
+    /// or so, and motes float up.
     fn still(&self, p: P) -> V {
-        let d = (p.x / self.ax).hypot((p.y - self.ay) / self.ay);
-        let sheen = 0.06 * soft(p.y + self.ay, 0.5 * self.ay);
-        self.primary * (0.1 + 0.95 * (-d * d * 1.6).exp()) + self.primary * sheen
+        let t = self.t * self.s;
+        let (cx, cy) = (0.3 * self.ax * (t * 0.11).sin(), self.ay * (0.15 + 0.15 * (t * 0.07 + 1.0).sin()));
+        let d = ((p.x - cx) / self.ax).hypot((p.y - self.ay - cy + 0.3) / self.ay);
+        let haze = fbm(p.x * 0.8 + t * 0.05, p.y * 0.8 - t * 0.03);
+        let body = (0.1 + 0.95 * (-d * d * 1.6).exp()) * (0.8 + 0.4 * haze);
+        let travel = 2.0 * self.ax + 2.0;
+        let sweep = (t * 0.125).rem_euclid(1.0) * travel - travel / 2.0;
+        let band = 0.22 * soft(p.x + p.y * 0.45 - sweep, 0.16);
+        let (mote, seed) = dots(p.x + 0.05 * (t * 0.4 + p.y * 3.0).sin(), p.y + t * 0.06, 0.13, 0.011, 60, 0.35);
+        let shimmer = 0.5 + 0.5 * (t * (0.8 + seed) + seed * 30.0).sin();
+        self.primary * (body + band) + mix(self.primary, V::WHITE, 0.35) * (mote * shimmer * 0.7)
     }
 
     /// Primary to secondary across the screen, as along the strip, with soft clouds in it.
     fn gradient(&self, p: P) -> V {
-        let along = smooth(0.0, 1.0, p.u * 0.85 + p.v * 0.15);
-        let cloud = fbm(p.x * 0.9 + 3.0, p.y * 0.9);
+        let t = self.t * self.s;
+        let along = smooth(0.0, 1.0, p.u * 0.85 + p.v * 0.15 + 0.12 * (t * 0.09).sin());
+        let cloud = fbm(p.x * 0.9 + 3.0 + t * 0.07, p.y * 0.9 + t * 0.02);
         mix(self.primary, self.secondary, along + (cloud - 0.5) * 0.35) * (0.45 + 0.55 * cloud)
     }
 
@@ -672,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn every_effect_fills_both_screens_and_moves_unless_it_is_still() {
+    fn every_effect_fills_both_screens_and_moves() {
         for size in [PUMP, CASE] {
             for effect in Effect::ALL {
                 if effect == Effect::Off {
@@ -682,8 +700,8 @@ mod tests {
                 assert_eq!(a.dimensions(), (size.w as u32, size.h as u32));
                 assert!(mean(&a) > 2.0, "{effect:?} on {size:?} is black");
                 let b = render(&frame(effect, 3.37), size);
-                // Like the LEDs, only Static and Gradient hold still.
-                assert_eq!(a != b, !effect.is_static(), "{effect:?} on {size:?}");
+                assert!(moves(effect));
+                assert_ne!(a, b, "{effect:?} on {size:?} holds still");
             }
         }
     }
@@ -712,7 +730,7 @@ mod tests {
         };
         let step = crate::panel::EFFECT_FRAME.as_secs_f32();
         for (name, size) in [("pump", PUMP), ("case", CASE)] {
-            for effect in Effect::ALL.into_iter().filter(|effect| !effect.is_static()) {
+            for effect in Effect::ALL.into_iter().filter(|effect| moves(*effect)) {
                 for index in 0..30 {
                     let image = render(&frame(effect, 5.0 + index as f32 * step), size);
                     let file = format!("{name}-{}-{index:03}.png", effect.name().replace(' ', "_"));

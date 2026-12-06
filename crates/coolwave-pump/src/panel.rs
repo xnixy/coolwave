@@ -1256,7 +1256,7 @@ fn panel_loop() {
             .then(live_effect)
             .flatten()
             .and_then(|view| view.frame());
-        let animated = effect.as_ref().is_some_and(EffectFrame::animated);
+        let animated = effect.as_ref().is_some_and(|frame| crate::scene::moves(frame.params().effect));
         let mut any_animated = false;
         if configs.iter().any(|config| config.drawing() || config.window_open) {
             // A little early counts as due, so sleeping a whole interval never skips a sample.
