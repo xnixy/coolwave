@@ -63,6 +63,7 @@ fn packet(payload: &[u8]) -> [u8; PAYLOAD_LEN + 1] {
 
 fn push_color(buf: &mut Vec<u8>, c: Rgb) {
     // Wire order verified on hardware: R, B, G.
+    let c = c.to_led();
     buf.extend_from_slice(&[c.r, c.b, c.g]);
 }
 

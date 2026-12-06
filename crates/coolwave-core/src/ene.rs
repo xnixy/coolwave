@@ -152,7 +152,7 @@ impl Ene {
         let (Some(&first), Some(&last)) = (changed.first(), changed.last()) else {
             return Ok(());
         };
-        let bytes: Vec<u8> = colors[first..=last].iter().flat_map(|c| [c.r, c.b, c.g]).collect();
+        let bytes: Vec<u8> = colors[first..=last].iter().map(|c| c.to_led()).flat_map(|c| [c.r, c.b, c.g]).collect();
         for (k, chunk) in bytes.chunks(BLOCK_BYTES).enumerate() {
             self.write_block(self.direct_reg + (3 * first + k * BLOCK_BYTES) as u16, chunk)?;
         }
@@ -162,7 +162,7 @@ impl Ene {
 
     /// Colors used by the hardware animations (30-byte blocks, like direct mode).
     pub fn set_effect_colors(&mut self, colors: &[Rgb]) -> io::Result<()> {
-        let bytes: Vec<u8> = colors.iter().take(self.led_count).flat_map(|c| [c.r, c.b, c.g]).collect();
+        let bytes: Vec<u8> = colors.iter().take(self.led_count).map(|c| c.to_led()).flat_map(|c| [c.r, c.b, c.g]).collect();
         for (k, chunk) in bytes.chunks(BLOCK_BYTES).enumerate() {
             self.write_block(self.effect_reg + (k * BLOCK_BYTES) as u16, chunk)?;
         }

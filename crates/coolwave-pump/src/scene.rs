@@ -62,23 +62,6 @@ impl V {
     fn max(self) -> f32 {
         self.0.max(self.1).max(self.2)
     }
-
-    fn min(self) -> f32 {
-        self.0.min(self.1).min(self.2)
-    }
-
-    /// The color at full saturation and the same strength: the grey in it taken out. LEDs show
-    /// a color like #e01b24 as a deep red, but an LCD shows its bit of green and blue, and the
-    /// backlight adds more, so on the screens it reads as pink. Taking the grey out makes the
-    /// screens look like the fans.
-    fn vivid(self) -> V {
-        let (peak, low) = (self.max(), self.min());
-        if peak - low < 1e-4 {
-            return self;
-        }
-        let k = peak / (peak - low);
-        V((self.0 - low) * k, (self.1 - low) * k, (self.2 - low) * k)
-    }
 }
 
 impl Add for V {
@@ -242,8 +225,8 @@ impl Scene {
         let shorter = columns.min(rows) as f32;
         Self {
             effect: params.effect,
-            primary: V::of(params.primary).vivid(),
-            secondary: V::of(params.secondary).vivid(),
+            primary: V::of(params.primary),
+            secondary: V::of(params.secondary),
             s: params.speed.clamp(0.05, 10.0),
             t,
             brightness: params.brightness.clamp(0.0, 1.0),
@@ -733,7 +716,7 @@ mod tests {
     #[test]
     fn one_color_effects_show_only_shades_of_that_color() {
         // The LEDs show Static, Breathing and Strobe as the primary color, dimmer or brighter,
-        // never whiter or pinker. So must the screens.
+        // never whiter. So must the screens.
         let primary = Rgb::new(224, 27, 36);
         for effect in [Effect::Static, Effect::Breathing, Effect::Strobe] {
             for t in [0.0, 0.3, 1.1, 2.6] {
@@ -746,9 +729,8 @@ mod tests {
                 }
                 for p in image.pixels().filter(|p| p[0] > 40) {
                     let (r, g, b) = (f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
-                    // #e01b24 at full saturation: red with a touch of blue, no green.
                     let (gr, br) = (g / r, b / r);
-                    assert!(gr < 0.03 && (br - 9.0 / 197.0).abs() < 0.03, "{effect:?} at {t}: {p:?}");
+                    assert!((gr - 27.0 / 224.0).abs() < 0.03 && (br - 36.0 / 224.0).abs() < 0.03, "{effect:?} at {t}: {p:?}");
                 }
             }
         }

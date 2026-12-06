@@ -107,7 +107,7 @@ impl Aura {
             }
             let mut p = Vec::with_capacity(5 + cnt * 3);
             p.extend_from_slice(&[0xEC, 0x40, flag, (off & 0xFF) as u8, cnt as u8]);
-            for c in &colors[off..off + cnt] {
+            for c in colors[off..off + cnt].iter().map(|c| c.to_led()) {
                 p.extend_from_slice(&[c.r, c.g, c.b]);
             }
             self.send(&p)?;
