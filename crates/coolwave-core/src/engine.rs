@@ -319,6 +319,21 @@ pub struct EffectFrame {
 }
 
 impl EffectFrame {
+    /// The effect at time `t` (seconds on the lighting clock), for drawing a moment on purpose.
+    pub fn at(params: Params, t: f32) -> Self {
+        Self { params, t }
+    }
+
+    /// The effect and its colors, speed and brightness.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// Seconds on the lighting clock, the same one the LEDs run on.
+    pub fn time(&self) -> f32 {
+        self.t
+    }
+
     /// Color at `pos` (0..1 along whatever is being drawn). `id` picks a stream for randomized effects.
     pub fn color(&self, pos: f32, id: u32) -> Rgb {
         effects::color_at(&self.params, self.t, pos, id)

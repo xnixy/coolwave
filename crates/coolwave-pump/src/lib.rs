@@ -22,6 +22,8 @@ mod media;
 pub mod model;
 mod msg;
 mod panel;
+/// The lighting effect as an animation for a screen.
+mod scene;
 mod sensors;
 mod session;
 mod settings;

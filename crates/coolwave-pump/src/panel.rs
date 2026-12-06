@@ -883,57 +883,9 @@ fn backdrop_from(mask: &[f32], color: [u8; 3], size: Size) -> RgbaImage {
 
 /// How often the dashboard is redrawn while it plays a moving lighting effect.
 pub const EFFECT_FRAME: Duration = Duration::from_millis(100);
-/// The effect is worked out on a grid this many cells across the screen's longer
-/// side and then smoothed up to the screen, which is far cheaper than one color per pixel.
-const FIELD: usize = 240;
-/// Randomized effects (twinkle, fire) get one number per block of this many cells, so their spots are large enough to see.
-const FIELD_BLOCK: usize = 12;
-
-/// The lighting effect as a full-screen background.
-fn effect_backdrop(effect: &EffectFrame, size: Size) -> RgbaImage {
-    let (width, height) = (size.w as usize, size.h as usize);
-    // Square cells: FIELD along the longer side, as many as fit along the other.
-    let longer = width.max(height) as f32;
-    let columns = ((FIELD as f32 * width as f32 / longer).round() as usize).max(1);
-    let rows = ((FIELD as f32 * height as f32 / longer).round() as usize).max(1);
-    let mut cells = Vec::with_capacity(columns * rows);
-    for row in 0..rows {
-        for column in 0..columns {
-            let (u, v) = ((column as f32 + 0.5) / columns as f32, (row as f32 + 0.5) / rows as f32);
-            let block = (row / FIELD_BLOCK * columns + column / FIELD_BLOCK) as u32;
-            let color = effect.screen(u, v, block);
-            cells.push([f32::from(color.r), f32::from(color.g), f32::from(color.b)]);
-        }
-    }
-    // For each screen row or column: the two cells it lies between, and how far along.
-    let spots = |pixels: usize, count: usize| -> Vec<(usize, usize, f32)> {
-        (0..pixels)
-            .map(|pixel| {
-                let at = ((pixel as f32 + 0.5) * count as f32 / pixels as f32 - 0.5).clamp(0.0, count as f32 - 1.0);
-                let low = at.floor() as usize;
-                (low, (low + 1).min(count - 1), at - low as f32)
-            })
-            .collect()
-    };
-    let (across_spots, down_spots) = (spots(width, columns), spots(height, rows));
-    let mut image = RgbaImage::new(width as u32, height as u32);
-    for (row, line) in image.chunks_exact_mut(width * 4).enumerate() {
-        let (top, bottom, down) = down_spots[row];
-        for (pixel, (left, right, across)) in line.chunks_exact_mut(4).zip(&across_spots) {
-            for channel in 0..3 {
-                let upper = cells[top * columns + left][channel] * (1.0 - across) + cells[top * columns + right][channel] * across;
-                let lower = cells[bottom * columns + left][channel] * (1.0 - across) + cells[bottom * columns + right][channel] * across;
-                pixel[channel] = (upper * (1.0 - down) + lower * down).round().min(255.0) as u8;
-            }
-            pixel[3] = 255;
-        }
-    }
-    image
-}
-
 /// A full-screen dashboard on the lighting effect.
 fn dashboard_on_effect(readings: &Readings, layout: &Layout, effect: &EffectFrame) -> RgbImage {
-    let mut canvas = effect_backdrop(effect, layout.size);
+    let mut canvas = crate::scene::render(effect, layout.size);
     // Every gauge, bar and tile gets its dark backdrop, so it stays readable on bright colors.
     // Plain text keeps the effect behind it: its shadow is enough, and a slab would hide most of the screen.
     let mut widgets = layout.widgets.clone();
@@ -1453,34 +1405,40 @@ mod tests {
         let primary = config.params.primary;
         let engine = Engine::start(Vec::new(), config);
         let frame = engine.effect_view().frame().expect("lights are on");
-        let image = effect_backdrop(&frame, PUMP);
-        for (x, y) in [(0, 0), (360, 360), (719, 719), (13, 700)] {
-            assert_eq!(image.get_pixel(x, y).0, [primary.r, primary.g, primary.b, 255]);
-        }
-        let wide = effect_backdrop(&frame, CASE);
-        assert_eq!(wide.dimensions(), (1920, 462));
-        for (x, y) in [(0, 0), (1919, 461), (960, 231)] {
-            assert_eq!(wide.get_pixel(x, y).0, [primary.r, primary.g, primary.b, 255]);
+        // Static lights the screen in the primary color: brightest low in the middle, never another hue.
+        for size in [PUMP, CASE] {
+            let image = crate::scene::render(&frame, size);
+            assert_eq!(image.dimensions(), (size.w as u32, size.h as u32));
+            let lit = image.get_pixel(size.w as u32 / 2, size.h as u32 - 10).0;
+            for (channel, wanted) in lit.iter().zip([primary.r, primary.g, primary.b]) {
+                assert!(channel.abs_diff(wanted) <= 24, "{lit:?} is not {primary:?}");
+            }
+            let corner = image.get_pixel(0, 0).0;
+            assert!(corner[2] < lit[2] / 2, "the top corners are darker");
         }
 
-        // Every effect fills the whole screen without a seam, and one frame fits well inside `EFFECT_FRAME`.
-        let mut layout = layout::arrange_dashboard(&stats::ALL[..8], Background::default(), PUMP);
-        if let Some(saved) = std::env::var_os("COOLWAVE_EFFECT_LAYOUT") {
-            layout = serde_json::from_slice(&std::fs::read(saved).expect("reads")).expect("a layout");
-        }
+        // Every effect makes a dashboard on both screens. Prints how long a frame takes and
+        // its size; COOLWAVE_EFFECT_SHOTS saves each one.
         let folder = std::env::var_os("COOLWAVE_EFFECT_SHOTS").map(std::path::PathBuf::from);
-        for effect in Effect::ALL {
-            if effect == Effect::Off {
-                continue;
+        for (name, size) in [("pump", PUMP), ("case", CASE)] {
+            let mut layout = layout::arrange_dashboard(&stats::ALL[..8], Background::default(), size);
+            if let Some(saved) = std::env::var_os("COOLWAVE_EFFECT_LAYOUT") {
+                layout = serde_json::from_slice(&std::fs::read(saved).expect("reads")).expect("a layout");
+                layout.size = size;
             }
-            engine.update(|config| config.params.effect = effect);
-            let frame = engine.effect_view().frame().expect("lights are on");
-            let began = Instant::now();
-            let picture = dashboard_on_effect(&sample(), &layout, &frame);
-            let jpeg = encode(&picture).expect("encodes");
-            println!("{}: {:?}, {} bytes", effect.name(), began.elapsed(), jpeg.len());
-            if let Some(folder) = &folder {
-                picture.save(folder.join(format!("{}.png", effect.name()))).expect("saves");
+            for effect in Effect::ALL {
+                if effect == Effect::Off {
+                    continue;
+                }
+                engine.update(|config| config.params.effect = effect);
+                let frame = engine.effect_view().frame().expect("lights are on");
+                let began = Instant::now();
+                let picture = dashboard_on_effect(&sample(), &layout, &frame);
+                let jpeg = encode(&picture).expect("encodes");
+                println!("{name} {}: {:?}, {} bytes", effect.name(), began.elapsed(), jpeg.len());
+                if let Some(folder) = &folder {
+                    picture.save(folder.join(format!("{name}-{}.png", effect.name()))).expect("saves");
+                }
             }
         }
     }
