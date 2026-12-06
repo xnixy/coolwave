@@ -123,8 +123,8 @@ fn startup(app: &adw::Application) {
         glib::timeout_add_seconds_local(3, || {
             let s = state().engine.status();
             eprintln!(
-                "coolwave: eurux [{} {:.0}fps] aura [{} {:.0}fps] gpu [{} {:.0}fps]",
-                s.eurux.state, s.eurux.fps, s.aura.state, s.aura.fps, s.gpu.state, s.gpu.fps
+                "coolwave: eurux [{} {:.0}fps] aura [{} {:.0}fps] gpu [{} {:.0}fps] gjallar [{} {:.0}fps]",
+                s.eurux.state, s.eurux.fps, s.aura.state, s.aura.fps, s.gpu.state, s.gpu.fps, s.gjallar.state, s.gjallar.fps
             );
             glib::ControlFlow::Continue
         });

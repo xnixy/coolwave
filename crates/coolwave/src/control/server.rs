@@ -143,11 +143,12 @@ fn status_line(control: &Control) -> String {
     let device = |d: &DeviceStatus| json!({ "connected": connected(d), "state": d.state });
     json!({
         "state": control.attention().map_or("off", |a| a.name()),
-        "connected": connected(&status.eurux) || connected(&status.aura) || connected(&status.gpu),
+        "connected": connected(&status.eurux) || connected(&status.aura) || connected(&status.gpu) || connected(&status.gjallar),
         "devices": {
             "eurux": device(&status.eurux),
             "aura": device(&status.aura),
             "gpu": device(&status.gpu),
+            "gjallar": device(&status.gjallar),
         },
     })
     .to_string()
@@ -162,7 +163,7 @@ mod tests {
 
     /// An engine that drives no hardware.
     fn quiet_engine() -> Engine {
-        Engine::start(Vec::new(), Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, ..Config::default() })
+        Engine::start(Vec::new(), Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, gjallar_enabled: false, ..Config::default() })
     }
 
     fn temp_socket(name: &str) -> PathBuf {

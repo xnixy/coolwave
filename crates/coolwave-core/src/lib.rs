@@ -5,6 +5,7 @@ pub mod aura;
 pub mod color;
 pub mod effects;
 pub mod ene;
+pub mod gjallar;
 pub mod engine;
 pub mod eurux;
 pub mod hid;

@@ -1471,7 +1471,7 @@ mod tests {
     fn a_dashboard_following_the_effect_plays_it_as_the_background() {
         use coolwave_core::effects::Effect;
         use coolwave_core::engine::{Config, Engine};
-        let mut config = Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, ..Config::default() };
+        let mut config = Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, gjallar_enabled: false, ..Config::default() };
         config.params.effect = Effect::Static;
         let primary = config.params.primary;
         let engine = Engine::start(Vec::new(), config);

@@ -7,6 +7,7 @@ use crate::attention::{Attention, Override};
 use crate::color::Rgb;
 use crate::effects::{self, Effect, Params};
 use crate::ene::Ene;
+use crate::gjallar::{self, Gjallar};
 use crate::eurux::{Eurux, FanColors, PortStatic};
 use crate::hwmon;
 use std::collections::BTreeMap;
@@ -90,6 +91,7 @@ pub enum Identify {
     EuruxPort(usize),
     Aura(u8),
     Gpu,
+    Gjallar,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -99,6 +101,8 @@ pub struct Config {
     pub eurux_enabled: bool,
     pub aura_enabled: bool,
     pub gpu_enabled: bool,
+    /// The ROG Gjallar soundbar.
+    pub gjallar_enabled: bool,
     /// Per-port, per-fan colors used instead of the effect when `Some` (Static only).
     pub eurux_custom: Option<Vec<Vec<FanColors>>>,
     /// Aura header settings keyed by header index.
@@ -125,6 +129,7 @@ impl Default for Config {
             eurux_enabled: true,
             aura_enabled: true,
             gpu_enabled: true,
+            gjallar_enabled: true,
             eurux_custom: None,
             aura_zones: BTreeMap::new(),
             fps: 30,
@@ -154,6 +159,7 @@ pub struct Status {
     pub eurux: DeviceStatus,
     pub aura: DeviceStatus,
     pub gpu: DeviceStatus,
+    pub gjallar: DeviceStatus,
     pub aura_zones: Vec<AuraZoneInfo>,
     pub eurux_rpm: [u16; crate::eurux::PORTS],
     /// Duty last sent per port (None = left to the controller).
@@ -164,8 +170,8 @@ struct Shared {
     config: Config,
     generation: u64,
     cpu_temp: f32,
-    /// Virtual LED counts per device (eurux, aura, gpu) for spatial effects.
-    leds: [usize; 3],
+    /// Virtual LED counts per device (eurux, aura, gpu, gjallar) for spatial effects.
+    leds: [usize; 4],
 }
 
 pub struct Engine {
@@ -179,7 +185,7 @@ pub struct Engine {
 impl Engine {
     pub fn start(layout: Vec<FanPort>, config: Config) -> Self {
         let eurux_leds = layout.iter().map(|p| p.fans * 3).sum();
-        let shared = Arc::new(Mutex::new(Shared { config, generation: 1, cpu_temp: 40.0, leds: [eurux_leds, 0, 0] }));
+        let shared = Arc::new(Mutex::new(Shared { config, generation: 1, cpu_temp: 40.0, leds: [eurux_leds, 0, 0, 0] }));
         let status = Arc::new(Mutex::new(Status::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let clock = Instant::now();
@@ -201,6 +207,10 @@ impl Engine {
         {
             let ctx = ctx.clone();
             handles.push(spawn("cw-gpu", Box::new(move || run_device(ctx, GpuDev::default()))));
+        }
+        {
+            let ctx = ctx.clone();
+            handles.push(spawn("cw-gjallar", Box::new(move || run_device(ctx, GjallarDev::default()))));
         }
         handles.push(spawn("cw-sensors", Box::new(move || run_sensors(ctx))));
         Self { shared, clock, status, stop, handles }
@@ -439,7 +449,8 @@ fn status_slot(s: &mut Status, slot: usize) -> &mut DeviceStatus {
     match slot {
         0 => &mut s.eurux,
         1 => &mut s.aura,
-        _ => &mut s.gpu,
+        2 => &mut s.gpu,
+        _ => &mut s.gjallar,
     }
 }
 
@@ -832,6 +843,81 @@ impl Device for GpuDev {
     }
 }
 
+// ---------------------------------------------------------------- ROG Gjallar soundbar
+
+/// The soundbar runs its own effects, so it is only written when the one it should show
+/// changes, at most this often (an attention fade would otherwise write every frame),
+const GJALLAR_GAP: Duration = Duration::from_millis(250);
+/// and rewritten this often in case something else (Gear Link, a power cycle) changed it.
+const GJALLAR_REFRESH: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct GjallarDev {
+    dev: Option<Gjallar>,
+    /// What it should show, from the latest frame.
+    wanted: Option<gjallar::Look>,
+    /// What it shows now and when that was written.
+    shown: Option<(Option<gjallar::Look>, Instant)>,
+}
+
+impl GjallarDev {
+    /// Write `wanted` if it differs from what is shown, without writing more often than
+    /// GJALLAR_GAP; `tick` catches up on a change that came too soon.
+    fn sync(&mut self) -> io::Result<()> {
+        if let Some((shown, at)) = self.shown
+            && (at.elapsed() < GJALLAR_GAP || (shown == self.wanted && at.elapsed() < GJALLAR_REFRESH))
+        {
+            return Ok(());
+        }
+        if let Some(dev) = self.dev.as_mut() {
+            dev.show(self.wanted)?;
+            self.shown = Some((self.wanted, Instant::now()));
+        }
+        Ok(())
+    }
+}
+
+impl Device for GjallarDev {
+    const SLOT: usize = 3;
+    fn enabled(cfg: &Config) -> bool {
+        cfg.gjallar_enabled
+    }
+    fn connected(&self) -> bool {
+        self.dev.is_some()
+    }
+    fn connect(&mut self) -> io::Result<String> {
+        self.dev = Some(Gjallar::open()?);
+        self.shown = None;
+        Ok("Connected".into())
+    }
+    fn disconnect(&mut self) {
+        self.dev = None;
+    }
+    fn leds(&self, _cfg: &Config) -> usize {
+        // It plays its own effects, so it takes no place in the shared strip.
+        0
+    }
+    fn render(&mut self, f: &Frame) -> io::Result<()> {
+        self.wanted = match f.cfg.identify {
+            // Flash white when it is the one asked for, and stay dark while another is.
+            Some((zone, _)) if f.identifying() => (zone == Identify::Gjallar).then_some(gjallar::Look {
+                effect: gjallar::HwEffect::Strobing,
+                color: Rgb::new(255, 255, 255),
+                brightness: 100,
+                speed: gjallar::FAST,
+            }),
+            _ => gjallar::look_for(&f.params),
+        };
+        self.sync()
+    }
+    fn tick(&mut self, _cfg: &Config, _status: &Mutex<Status>) -> io::Result<()> {
+        if self.shown.is_some() {
+            self.sync()?;
+        }
+        Ok(())
+    }
+}
+
 /// TOML tables need string keys; store header indices as "0", "1", ...
 mod u8_keys {
     use super::ZoneCfg;
@@ -863,7 +949,7 @@ mod tests {
 
     #[test]
     fn effect_view_follows_the_config() {
-        let mut config = Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, ..Config::default() };
+        let mut config = Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, gjallar_enabled: false, ..Config::default() };
         config.params.effect = Effect::Static;
         let engine = Engine::start(Vec::new(), config);
         let view = engine.effect_view();
@@ -878,7 +964,7 @@ mod tests {
 
     #[test]
     fn attention_covers_the_saved_effect_without_changing_it() {
-        let mut config = Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, ..Config::default() };
+        let mut config = Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, gjallar_enabled: false, ..Config::default() };
         config.params.effect = Effect::Fire;
         let engine = Engine::start(Vec::new(), config);
         let control = engine.control();
@@ -894,7 +980,7 @@ mod tests {
 
     #[test]
     fn asking_for_the_current_state_again_does_nothing() {
-        let engine = Engine::start(Vec::new(), Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, ..Config::default() });
+        let engine = Engine::start(Vec::new(), Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, gjallar_enabled: false, ..Config::default() });
         let control = engine.control();
         control.set_attention(Some(Attention::Spill));
         let first = engine.config().attention;

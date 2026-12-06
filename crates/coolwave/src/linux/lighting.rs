@@ -128,7 +128,9 @@ pub fn build(engine: Rc<Engine>, layout: &[FanPort]) -> gtk::Widget {
     let aura_row = adw::SwitchRow::builder().title("Motherboard, AIO and Polymo panel").active(cfg.aura_enabled).build();
     let gpu_row = adw::SwitchRow::builder().title("ROG Astral RTX 5090").active(cfg.gpu_enabled).build();
     gpu_row.add_suffix(&identify_button(&engine, Identify::Gpu));
-    for r in [&eurux_row, &aura_row, &gpu_row] {
+    let gjallar_row = adw::SwitchRow::builder().title("ROG Gjallar soundbar").active(cfg.gjallar_enabled).build();
+    gjallar_row.add_suffix(&identify_button(&engine, Identify::Gjallar));
+    for r in [&eurux_row, &aura_row, &gpu_row, &gjallar_row] {
         devices.add(r);
     }
     // GPU: synced software effect or the card's own animation
@@ -175,6 +177,10 @@ pub fn build(engine: Rc<Engine>, layout: &[FanPort]) -> gtk::Widget {
         let on = r.is_active();
         engine.update(|c| c.gpu_enabled = on);
         sync_colors();
+    }));
+    gjallar_row.connect_active_notify(glib::clone!(#[strong] engine, move |r| {
+        let on = r.is_active();
+        engine.update(|c| c.gjallar_enabled = on);
     }));
 
     // ---------------------------------------------------------- Motherboard zones (filled once the controller reports them)
@@ -240,6 +246,7 @@ pub fn build(engine: Rc<Engine>, layout: &[FanPort]) -> gtk::Widget {
         eurux_row.set_subtitle(&fmt(&st.eurux));
         aura_row.set_subtitle(&fmt(&st.aura));
         gpu_row.set_subtitle(&fmt(&st.gpu));
+        gjallar_row.set_subtitle(&fmt(&st.gjallar));
 
         if !*zones_built.borrow() && !st.aura_zones.is_empty() {
             *zones_built.borrow_mut() = true;

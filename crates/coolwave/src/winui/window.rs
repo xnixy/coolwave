@@ -68,12 +68,13 @@ impl Page {
     }
 }
 
-/// The three lighting devices, for their switches.
+/// The lighting devices, for their switches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Device {
     Eurux,
     Aura,
     Gpu,
+    Gjallar,
 }
 
 /// Which of a fan's three zones a color is for.

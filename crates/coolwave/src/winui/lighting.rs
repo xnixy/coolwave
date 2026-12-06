@@ -54,6 +54,7 @@ impl MainWindow {
                 Device::Eurux => config.eurux_enabled = on,
                 Device::Aura => config.aura_enabled = on,
                 Device::Gpu => config.gpu_enabled = on,
+                Device::Gjallar => config.gjallar_enabled = on,
             }),
             Message::Identify(zone) => core.engine.identify(zone, IDENTIFY_SECONDS),
             Message::GpuAnimation(Some(index)) => {
@@ -221,6 +222,7 @@ impl MainWindow {
             device("ROG EURUX fans", config.eurux_enabled, &status.eurux, Device::Eurux, None),
             device("Motherboard, AIO and Polymo panel", config.aura_enabled, &status.aura, Device::Aura, None),
             device("ROG Astral RTX 5090", config.gpu_enabled, &status.gpu, Device::Gpu, Some(Identify::Gpu)),
+            device("ROG Gjallar soundbar", config.gjallar_enabled, &status.gjallar, Device::Gjallar, Some(Identify::Gjallar)),
         ];
         let current = config.gpu_hardware;
         let mut modes: Vec<&str> = vec![SYNCED_LABEL];

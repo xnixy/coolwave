@@ -34,6 +34,7 @@ impl Core {
             settings.lighting.eurux_enabled = false;
             settings.lighting.aura_enabled = false;
             settings.lighting.gpu_enabled = false;
+            settings.lighting.gjallar_enabled = false;
         }
         let engine = Engine::start(settings.fan_layout.clone(), settings.lighting.clone());
         let effect_before_off = match settings.lighting.params.effect {

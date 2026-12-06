@@ -7,5 +7,7 @@ SUBSYSTEMS=="usb|hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1bed", TAG
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1de7", TAG+="uaccess"
 # ROG VisionCore case screen (same screen platform as the pump)
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1daa", TAG+="uaccess"
+# ROG Gjallar soundbar (its lighting interface)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1cb0", TAG+="uaccess"
 # GPU lighting (ENE controller). NVIDIA buses only: the motherboard SMBus stays root-only.
 SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter *", TAG+="uaccess"
