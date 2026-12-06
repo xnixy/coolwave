@@ -315,17 +315,18 @@ impl Scene {
         self.primary * (0.04 + orb + halo + motes) + V::WHITE * (soft(r, 0.1 + 0.08 * k) * k * 0.5)
     }
 
-    /// A burst of rays with each flash, and a ring thrown outward as it fades.
+    /// A burst of rays with each flash, and a ring thrown outward as it fades. Between flashes
+    /// the screen goes dark as quickly as the fans do.
     fn strobe(&self, p: P) -> V {
         let beat = self.t * self.s * 4.0;
         let f = beat.rem_euclid(1.0);
         let on = f < 0.15;
-        let light = if on { 1.0 } else { (-(f - 0.15) * 12.0).exp() };
+        let light = if on { 1.0 } else { (-(f - 0.15) * 40.0).exp() };
         let r = p.r();
         let spin = beat.floor() * 0.37;
         let rays = (0.5 + 0.5 * ((p.turn() + spin) * TAU * 9.0).cos()).powi(10) * soft(r, 1.6);
         let ring_at = f * (self.ax.hypot(self.ay) + 0.3);
-        let ring = glow((r - ring_at).abs(), 0.03) * (1.0 - f).powi(2) * 0.8;
+        let ring = glow((r - ring_at).abs(), 0.03) * (1.0 - f).powi(4) * 0.6;
         let mut c = self.primary * (light * (0.12 + 0.6 * soft(r, 0.9)) + rays * light * 0.9 + ring);
         if on {
             c = c + V::WHITE * (soft(r, 0.3) * 0.8);
@@ -426,7 +427,7 @@ impl Scene {
                 );
                 // Like an LED: each star decides in each slot whether it flares.
                 let clock = self.t * self.s * 2.0 + seed * 7.0;
-                let flares = hash((seed * 65535.0) as u32, clock as u32) > 0.8;
+                let flares = hash((seed * 65535.0) as u32, clock as u32) > 0.85;
                 let k = if flares { 1.0 - ((clock.rem_euclid(1.0)) * 2.0 - 1.0).abs() } else { 0.0 };
                 let (ddx, ddy) = (p.x - sx, p.y - sy);
                 let d = ddx.hypot(ddy);
@@ -602,14 +603,29 @@ impl Scene {
         (color * texture + mix(seam, V::WHITE, 0.4) * (glow(side, 0.02) * 0.9)) * k
     }
 
-    /// Drops landing all over the screen, rings spreading from each in shifting hues.
+    /// Rings spreading from the middle on the LEDs' beat, in the hue the LEDs slowly shift
+    /// through, over water lit in the second color. Faint drops land around them in that hue.
     fn ripple(&self, p: P) -> V {
         let w = self.t * self.s;
         let caustic = ((p.x * 5.0 + w * 0.8).sin() + (p.y * 6.0 - w).sin() + ((p.x + p.y) * 4.0 + w * 0.6).sin()).abs() / 3.0;
         let mut c = self.secondary * (0.05 + 0.06 * caustic);
-        let drops = 7;
+        // As along a strip from its middle: 0 in the middle of the screen, 1 in the corners.
+        let reach = self.ax.hypot(self.ay);
+        let r = p.r() / reach;
+        let phase = w * 0.6 - r * 0.6;
+        let hue = hsv(phase * 0.05, 0.9, 1.0);
+        let band = pulse(phase, 4);
+        let mut rings = 0.0;
+        for echo in 0..3 {
+            let behind = phase - echo as f32 * 0.08;
+            let off = (behind - behind.round()).abs() / 0.6 * reach;
+            rings += glow(off, 0.01) * (1.0 - echo as f32 * 0.35);
+        }
+        let fade = 1.0 - 0.6 * r;
+        c = c + hue * ((rings * 0.7 + band * 0.2) * fade) + V::WHITE * (soft(p.r(), 0.05) * band * 0.15);
+        let drops = 4;
         for i in 0..drops {
-            let clock = w * 0.6 + i as f32 / drops as f32;
+            let clock = w * 0.45 + i as f32 / drops as f32;
             let n = clock.floor() as u32;
             let age = clock.rem_euclid(1.0);
             let (cx, cy) = (
@@ -617,18 +633,9 @@ impl Scene {
                 (hash(i, n.wrapping_add(99)) * 2.0 - 1.0) * (self.ay - 0.15),
             );
             let d = (p.x - cx).hypot(p.y - cy);
-            let spread = age * 1.5;
-            let fade = (1.0 - age).powf(1.5);
-            let mut rings = 0.0;
-            for ring in 0..3 {
-                let at = spread - ring as f32 * 0.13;
-                if at > 0.0 {
-                    rings += glow((d - at).abs(), 0.009) * (1.0 - ring as f32 * 0.3);
-                }
-            }
-            let splash = soft(d, 0.04) * (1.0 - age * 6.0).max(0.0);
-            let hue = (n + i) as f32 * 0.13 + clock * 0.05;
-            c = c + hsv(hue, 0.8, 1.0) * (rings * fade + splash);
+            let spread = age * 0.8;
+            let ring = glow((d - spread).abs(), 0.007) + glow((d - spread + 0.1).abs(), 0.007) * 0.5;
+            c = c + hue * (ring * (1.0 - age).powi(2) * 0.35);
         }
         c
     }
@@ -719,6 +726,17 @@ mod tests {
         let full = render(&frame(Effect::Breathing, 4.0 * breath + breath / 2.0), PUMP);
         let empty = render(&frame(Effect::Breathing, 4.0 * breath), PUMP);
         assert!(mean(&full) > 2.0 * mean(&empty));
+        // Between flashes the strobe is as dark as the fans are.
+        let between = render(&frame(Effect::Strobe, 10.0 * beat + 0.6 * beat), PUMP);
+        assert!(mean(&between) * 8.0 < mean(&flash));
+        // Ripple's ring leaves the middle when the LEDs pulse there, in the hue they show.
+        let ring = 1.0 / (speed * 0.6);
+        let middle = |t: f32| *render(&frame(Effect::Ripple, t), PUMP).get_pixel(360, 360);
+        let (on, off) = (middle(5.0 * ring), middle(5.5 * ring));
+        let sum = |p: image::Rgba<u8>| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
+        assert!(sum(on) > 2 * sum(off), "{on:?} {off:?}");
+        let led = coolwave_core::effects::color_at(&frame(Effect::Ripple, 5.0 * ring).params().clone(), 5.0 * ring, 0.5, 0);
+        assert!(led.g > led.b && on[1] > on[2], "{led:?} {on:?}");
     }
 
     /// COOLWAVE_SCENE_CLIP=folder saves three seconds of every effect at the screen's frame
