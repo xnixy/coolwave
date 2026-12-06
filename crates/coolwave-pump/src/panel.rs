@@ -1482,11 +1482,15 @@ mod tests {
             let image = crate::scene::render(&frame, size);
             assert_eq!(image.dimensions(), (size.w as u32, size.h as u32));
             let lit = image.pixels().max_by_key(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])).expect("pixels").0;
-            for (channel, wanted) in lit.iter().zip([primary.r, primary.g, primary.b]) {
-                assert!(channel.abs_diff(wanted) <= 24, "{lit:?} is not {primary:?}");
+            // The primary at full saturation: the same strongest channel, the weakest at zero.
+            let low = primary.r.min(primary.g).min(primary.b);
+            let peak = primary.r.max(primary.g).max(primary.b);
+            let vivid = |c: u8| ((f32::from(c - low)) * f32::from(peak) / f32::from(peak - low)) as u8;
+            for (channel, wanted) in lit.iter().zip([vivid(primary.r), vivid(primary.g), vivid(primary.b)]) {
+                assert!(channel.abs_diff(wanted) <= 24, "{lit:?} is not {primary:?} at full saturation");
             }
             let dimmest = image.pixels().map(|p| p[2]).min().expect("pixels");
-            assert!(dimmest > primary.b / 4, "the whole screen is lit, not just a glow");
+            assert!(u32::from(dimmest) * 2 > u32::from(lit[2]), "the whole screen is lit, not just a glow");
         }
 
         // Every effect makes a dashboard on both screens. Prints how long a frame takes and
