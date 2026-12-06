@@ -1075,12 +1075,48 @@ pub fn compose(picture: &mut RgbImage, overlay: &RgbaImage) {
     }
 }
 
+/// A frame for the screens: a baseline JPEG with 4:2:0 colour, like the ones ffmpeg makes for
+/// photos and clips. The case screen stays black on full-colour (4:4:4) JPEGs.
 pub fn encode(picture: &RgbImage) -> Option<Vec<u8>> {
+    let width = u16::try_from(picture.width()).ok()?;
+    let height = u16::try_from(picture.height()).ok()?;
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88)
-        .encode_image(picture)
-        .ok()?;
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, 90);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+    encoder.encode(picture.as_raw(), width, height, jpeg_encoder::ColorType::Rgb).ok()?;
+    number_components_from_one(&mut out);
     Some(out)
+}
+
+/// jpeg-encoder numbers the colour components 0, 1, 2. ffmpeg and libjpeg, whose frames the
+/// screens are known to show, number them 1, 2, 3, so renumber them in the frame header and the
+/// scan header.
+fn number_components_from_one(jpeg: &mut [u8]) {
+    let mut at = 2;
+    while at + 4 <= jpeg.len() && jpeg[at] == 0xff {
+        let marker = jpeg[at + 1];
+        let length = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        let Some(segment) = jpeg.get_mut(at + 4..at + 2 + length) else { return };
+        match marker {
+            // Start of frame: precision, height, width, count, then 3 bytes per component.
+            0xc0 if segment.len() >= 6 => {
+                let count = usize::from(segment[5]);
+                for component in segment[6..].as_chunks_mut::<3>().0.iter_mut().take(count) {
+                    component[0] += 1;
+                }
+            }
+            // Start of scan: count, then 2 bytes per component. The entropy-coded data follows.
+            0xda if !segment.is_empty() => {
+                let count = usize::from(segment[0]);
+                for component in segment[1..].as_chunks_mut::<2>().0.iter_mut().take(count) {
+                    component[0] += 1;
+                }
+                return;
+            }
+            _ => {}
+        }
+        at += 2 + length;
+    }
 }
 
 /// What the panel should show. Set by the window, read by the panel thread.
@@ -1394,6 +1430,41 @@ mod tests {
             Some(64.0 * 1_073_741_824.0),
         );
         readings
+    }
+
+    /// The frame type and each colour component's id and sampling factors, from the frame
+    /// header, and the component ids the scan header names.
+    fn components(jpeg: &[u8]) -> (u8, Vec<(u8, u8)>, Vec<u8>) {
+        let (mut frame, mut scan) = (None, Vec::new());
+        let mut at = 2;
+        while at + 4 <= jpeg.len() && jpeg[at] == 0xff {
+            let marker = jpeg[at + 1];
+            let length = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+            let segment = &jpeg[at + 4..at + 2 + length];
+            if (0xc0..=0xc2).contains(&marker) {
+                let ids = segment[6..].as_chunks::<3>().0.iter().take(usize::from(segment[5])).map(|component| (component[0], component[1])).collect();
+                frame = Some((marker, ids));
+            }
+            if marker == 0xda {
+                scan = segment[1..].as_chunks::<2>().0.iter().take(usize::from(segment[0])).map(|component| component[0]).collect();
+                break;
+            }
+            at += 2 + length;
+        }
+        let (marker, ids) = frame.expect("a start-of-frame marker");
+        (marker, ids, scan)
+    }
+
+    #[test]
+    fn frames_are_baseline_jpegs_with_half_resolution_colour() {
+        for size in [PUMP, CASE] {
+            let picture = RgbImage::from_pixel(size.w as u32, size.h as u32, image::Rgb([200, 30, 40]));
+            let jpeg = encode(&picture).expect("encodes");
+            let expected = (0xc0, vec![(1, 0x22), (2, 0x11), (3, 0x11)], vec![1, 2, 3]);
+            assert_eq!(components(&jpeg), expected, "{size:?}");
+            let back = image::load_from_memory(&jpeg).expect("decodes").to_rgb8();
+            assert_eq!(back.dimensions(), picture.dimensions());
+        }
     }
 
     #[test]
