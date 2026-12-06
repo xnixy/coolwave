@@ -66,7 +66,7 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     readings.add(&units);
     let file = adw::ActionRow::builder()
         .title("Settings file")
-        .subtitle(settings::settings_path().display().to_string())
+        .subtitle(settings::settings_path(ui.model).display().to_string())
         .subtitle_selectable(true)
         .build();
     file.add_css_class("property");

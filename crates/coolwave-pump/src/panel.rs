@@ -1,8 +1,10 @@
-//! The stats widgets: drawn on this computer and sent to the pump as part of
+//! The stats widgets: drawn on this computer and sent to the screen as part of
 //! the picture, the way the ASUS app does it. Either over the user's photo or
-//! video, or as a full dashboard on its own background.
+//! video, or as a full dashboard on its own background. Every picture is drawn
+//! at the size of the screen it is for.
 
-use crate::layout::{Backdrop, Background, Layout, Style, Widget};
+use crate::layout::{Backdrop, Background, Layout, Size, Style, Widget};
+use crate::model::Model;
 use crate::stats::{self, Metric, Readings, Sampler};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use image::{Rgb, RgbImage, Rgba, RgbaImage};
@@ -11,8 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-
-pub const SIZE: u32 = 720;
 
 const WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
 const MUTED: Rgba<u8> = Rgba([206, 201, 213, 255]);
@@ -43,8 +43,8 @@ fn fonts() -> &'static (FontRef<'static>, FontRef<'static>) {
 }
 
 /// Widgets on a transparent canvas, to lay over a photo or video.
-pub fn overlay(readings: &Readings, widgets: &[Widget]) -> RgbaImage {
-    let mut canvas = RgbaImage::new(SIZE, SIZE);
+pub fn overlay(readings: &Readings, widgets: &[Widget], size: Size) -> RgbaImage {
+    let mut canvas = RgbaImage::new(size.w as u32, size.h as u32);
     draw_widgets(&mut canvas, readings, widgets);
     canvas
 }
@@ -349,8 +349,8 @@ fn plate(canvas: &mut RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32, solid: bool
     let cut = (0.16 * w.min(h)).clamp(8.0, 22.0);
     let fill = with_alpha(PLATE, if solid { 232 } else { 130 });
     let bracket = with_alpha(accent, 255);
-    for py in (y0.floor().max(0.0) as i32)..(y1.ceil().min(SIZE as f32) as i32) {
-        for px in (x0.floor().max(0.0) as i32)..(x1.ceil().min(SIZE as f32) as i32) {
+    for py in (y0.floor().max(0.0) as i32)..(y1.ceil().min(canvas.height() as f32) as i32) {
+        for px in (x0.floor().max(0.0) as i32)..(x1.ceil().min(canvas.width() as f32) as i32) {
             let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
             // Distances outside each edge; the largest is the distance outside the plate.
             let top = (y0 - fy).max((cut - (fx - x0) - (fy - y0)) * std::f32::consts::FRAC_1_SQRT_2);
@@ -390,8 +390,8 @@ fn seg_arc(
     }
     let inner = (outer - thickness).max(0.0);
     let step = sweep / count as f32;
-    for py in ((cy - outer - 1.0).floor().max(0.0) as i32)..((cy + outer + 1.0).ceil().min(SIZE as f32) as i32) {
-        for px in ((cx - outer - 1.0).floor().max(0.0) as i32)..((cx + outer + 1.0).ceil().min(SIZE as f32) as i32) {
+    for py in ((cy - outer - 1.0).floor().max(0.0) as i32)..((cy + outer + 1.0).ceil().min(canvas.height() as f32) as i32) {
+        for px in ((cx - outer - 1.0).floor().max(0.0) as i32)..((cx + outer + 1.0).ceil().min(canvas.width() as f32) as i32) {
             let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
             let square = dx * dx + dy * dy;
             if square > (outer + 1.0) * (outer + 1.0) || square < (inner - 1.0).max(0.0).powi(2) {
@@ -437,11 +437,11 @@ fn seg_strip(
         return;
     }
     let pitch = (width + gap) / count as f32;
-    for py in (y0.floor().max(0.0) as i32)..(y1.ceil().min(SIZE as f32) as i32) {
+    for py in (y0.floor().max(0.0) as i32)..(y1.ceil().min(canvas.height() as f32) as i32) {
         let fy = py as f32 + 0.5;
         let rows = (fy - y0 + 0.5).clamp(0.0, 1.0).min((y1 - fy + 0.5).clamp(0.0, 1.0));
         let shift = lean * (y1 - fy) / height;
-        for px in (x0.floor().max(0.0) as i32)..(x1.ceil().min(SIZE as f32) as i32) {
+        for px in (x0.floor().max(0.0) as i32)..(x1.ceil().min(canvas.width() as f32) as i32) {
             let along = px as f32 + 0.5 - x0 - shift;
             if along < -0.5 {
                 continue;
@@ -847,20 +847,23 @@ fn bar_widget(canvas: &mut RgbaImage, readings: &Readings, widget: &Widget) {
 }
 
 /// The dashboard's background, before any widgets.
-pub fn backdrop(background: Background) -> RgbaImage {
-    backdrop_from(&glow_mask(background.style), background.color)
+pub fn backdrop(background: Background, size: Size) -> RgbaImage {
+    backdrop_from(&glow_mask(background.style, size), background.color, size)
 }
 
 /// How strongly the glow shows at each pixel, row by row. The slow part of a
-/// backdrop, and the same for every color.
-fn glow_mask(style: Backdrop) -> Vec<f32> {
-    let mut mask = Vec::with_capacity((SIZE * SIZE) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+/// backdrop, and the same for every color. Placed and sized in proportion to
+/// the screen, so the pump's backdrop is the one it always had.
+fn glow_mask(style: Backdrop, size: Size) -> Vec<f32> {
+    let (width, height) = (size.w as u32, size.h as u32);
+    let diagonal = size.w.hypot(size.h) / 720f32.hypot(720.0);
+    let mut mask = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
             let (x, y) = (x as f32, y as f32);
             mask.push(match style {
-                Backdrop::Glow => falloff(x - 560.0, y - 600.0, 620.0, 1.6),
-                Backdrop::Spotlight => falloff(x - 360.0, y - 360.0, 520.0, 1.8) * 0.8,
+                Backdrop::Glow => falloff(x - size.w * 560.0 / 720.0, y - size.h * 600.0 / 720.0, 620.0 * diagonal, 1.6),
+                Backdrop::Spotlight => falloff(x - size.w / 2.0, y - size.h / 2.0, 520.0 * diagonal, 1.8) * 0.8,
                 Backdrop::Plain => 0.0,
             });
         }
@@ -868,9 +871,9 @@ fn glow_mask(style: Backdrop) -> Vec<f32> {
     mask
 }
 
-fn backdrop_from(mask: &[f32], color: [u8; 3]) -> RgbaImage {
+fn backdrop_from(mask: &[f32], color: [u8; 3], size: Size) -> RgbaImage {
     let [r, g, b] = color.map(f32::from);
-    let mut image = RgbaImage::new(SIZE, SIZE);
+    let mut image = RgbaImage::new(size.w as u32, size.h as u32);
     for (pixel, glow) in image.pixels_mut().zip(mask) {
         let channel = |base: f32, color: f32| (base + color * 0.3 * glow).round().min(255.0) as u8;
         *pixel = Rgba([channel(10.0, r), channel(8.0, g), channel(13.0, b), 255]);
@@ -880,39 +883,46 @@ fn backdrop_from(mask: &[f32], color: [u8; 3]) -> RgbaImage {
 
 /// How often the dashboard is redrawn while it plays a moving lighting effect.
 pub const EFFECT_FRAME: Duration = Duration::from_millis(100);
-/// The effect is worked out on a grid this many cells wide and then smoothed
-/// up to the screen, which is far cheaper than one color per pixel.
+/// The effect is worked out on a grid this many cells across the screen's longer
+/// side and then smoothed up to the screen, which is far cheaper than one color per pixel.
 const FIELD: usize = 240;
 /// Randomized effects (twinkle, fire) get one number per block of this many cells, so their spots are large enough to see.
 const FIELD_BLOCK: usize = 12;
 
 /// The lighting effect as a full-screen background.
-fn effect_backdrop(effect: &EffectFrame) -> RgbaImage {
-    let mut cells = Vec::with_capacity(FIELD * FIELD);
-    for row in 0..FIELD {
-        for column in 0..FIELD {
-            let (u, v) = ((column as f32 + 0.5) / FIELD as f32, (row as f32 + 0.5) / FIELD as f32);
-            let block = (row / FIELD_BLOCK * FIELD + column / FIELD_BLOCK) as u32;
+fn effect_backdrop(effect: &EffectFrame, size: Size) -> RgbaImage {
+    let (width, height) = (size.w as usize, size.h as usize);
+    // Square cells: FIELD along the longer side, as many as fit along the other.
+    let longer = width.max(height) as f32;
+    let columns = ((FIELD as f32 * width as f32 / longer).round() as usize).max(1);
+    let rows = ((FIELD as f32 * height as f32 / longer).round() as usize).max(1);
+    let mut cells = Vec::with_capacity(columns * rows);
+    for row in 0..rows {
+        for column in 0..columns {
+            let (u, v) = ((column as f32 + 0.5) / columns as f32, (row as f32 + 0.5) / rows as f32);
+            let block = (row / FIELD_BLOCK * columns + column / FIELD_BLOCK) as u32;
             let color = effect.screen(u, v, block);
             cells.push([f32::from(color.r), f32::from(color.g), f32::from(color.b)]);
         }
     }
     // For each screen row or column: the two cells it lies between, and how far along.
-    let size = SIZE as usize;
-    let spots: Vec<(usize, usize, f32)> = (0..size)
-        .map(|pixel| {
-            let at = ((pixel as f32 + 0.5) * FIELD as f32 / size as f32 - 0.5).clamp(0.0, FIELD as f32 - 1.0);
-            let low = at.floor() as usize;
-            (low, (low + 1).min(FIELD - 1), at - low as f32)
-        })
-        .collect();
-    let mut image = RgbaImage::new(SIZE, SIZE);
-    for (row, line) in image.chunks_exact_mut(size * 4).enumerate() {
-        let (top, bottom, down) = spots[row];
-        for (pixel, (left, right, across)) in line.chunks_exact_mut(4).zip(&spots) {
+    let spots = |pixels: usize, count: usize| -> Vec<(usize, usize, f32)> {
+        (0..pixels)
+            .map(|pixel| {
+                let at = ((pixel as f32 + 0.5) * count as f32 / pixels as f32 - 0.5).clamp(0.0, count as f32 - 1.0);
+                let low = at.floor() as usize;
+                (low, (low + 1).min(count - 1), at - low as f32)
+            })
+            .collect()
+    };
+    let (across_spots, down_spots) = (spots(width, columns), spots(height, rows));
+    let mut image = RgbaImage::new(width as u32, height as u32);
+    for (row, line) in image.chunks_exact_mut(width * 4).enumerate() {
+        let (top, bottom, down) = down_spots[row];
+        for (pixel, (left, right, across)) in line.chunks_exact_mut(4).zip(&across_spots) {
             for channel in 0..3 {
-                let upper = cells[top * FIELD + left][channel] * (1.0 - across) + cells[top * FIELD + right][channel] * across;
-                let lower = cells[bottom * FIELD + left][channel] * (1.0 - across) + cells[bottom * FIELD + right][channel] * across;
+                let upper = cells[top * columns + left][channel] * (1.0 - across) + cells[top * columns + right][channel] * across;
+                let lower = cells[bottom * columns + left][channel] * (1.0 - across) + cells[bottom * columns + right][channel] * across;
                 pixel[channel] = (upper * (1.0 - down) + lower * down).round().min(255.0) as u8;
             }
             pixel[3] = 255;
@@ -923,7 +933,7 @@ fn effect_backdrop(effect: &EffectFrame) -> RgbaImage {
 
 /// A full-screen dashboard on the lighting effect.
 fn dashboard_on_effect(readings: &Readings, layout: &Layout, effect: &EffectFrame) -> RgbImage {
-    let mut canvas = effect_backdrop(effect);
+    let mut canvas = effect_backdrop(effect, layout.size);
     // Every gauge, bar and tile gets its dark backdrop, so it stays readable on bright colors.
     // Plain text keeps the effect behind it: its shadow is enough, and a slab would hide most of the screen.
     let mut widgets = layout.widgets.clone();
@@ -1057,8 +1067,8 @@ fn fill_rounded(
     let radius = radius.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     let (half_w, half_h) = ((x1 - x0) / 2.0 - radius, (y1 - y0) / 2.0 - radius);
-    for py in (y0.floor().max(0.0) as i32)..(y1.ceil().min(SIZE as f32) as i32) {
-        for px in (x0.floor().max(0.0) as i32)..(x1.ceil().min(SIZE as f32) as i32) {
+    for py in (y0.floor().max(0.0) as i32)..(y1.ceil().min(canvas.height() as f32) as i32) {
+        for px in (x0.floor().max(0.0) as i32)..(x1.ceil().min(canvas.width() as f32) as i32) {
             let qx = ((px as f32 + 0.5 - cx).abs() - half_w).max(0.0);
             let qy = ((py as f32 + 0.5 - cy).abs() - half_h).max(0.0);
             let distance = (qx * qx + qy * qy).sqrt() - radius;
@@ -1072,7 +1082,7 @@ fn fill_rounded(
 
 /// Source-over blend in straight alpha, so a transparent canvas stays usable as an overlay.
 fn blend(canvas: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage: f32) {
-    if x < 0 || y < 0 || x >= SIZE as i32 || y >= SIZE as i32 {
+    if x < 0 || y < 0 || x >= canvas.width() as i32 || y >= canvas.height() as i32 {
         return;
     }
     let pixel = canvas.get_pixel_mut(x as u32, y as u32);
@@ -1091,7 +1101,7 @@ fn blend(canvas: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage: f32)
 }
 
 fn flatten(canvas: &RgbaImage) -> RgbImage {
-    RgbImage::from_fn(SIZE, SIZE, |x, y| {
+    RgbImage::from_fn(canvas.width(), canvas.height(), |x, y| {
         let pixel = canvas.get_pixel(x, y);
         Rgb([pixel[0], pixel[1], pixel[2]])
     })
@@ -1124,13 +1134,23 @@ pub fn encode(picture: &RgbImage) -> Option<Vec<u8>> {
 /// What the panel should show. Set by the window, read by the panel thread.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
-    /// Widgets over the user's photo or video, while that is on the pump.
+    /// Widgets over the user's photo or video, while that is on the screen.
     pub picture: Option<Vec<Widget>>,
-    /// The dashboard, while it is on the pump.
+    /// The dashboard, while it is on the screen.
     pub dashboard: Option<Layout>,
     /// The window is open and shows live readings.
     pub window_open: bool,
     pub fahrenheit: bool,
+}
+
+impl Config {
+    fn draws_on_picture(&self) -> bool {
+        self.picture.as_ref().is_some_and(|widgets| !widgets.is_empty())
+    }
+
+    fn drawing(&self) -> bool {
+        self.draws_on_picture() || self.dashboard.is_some()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1141,9 +1161,9 @@ pub struct Rendered {
     pub dashboard: Option<Arc<Vec<u8>>>,
 }
 
-/// Shared between the window, the panel thread, and the screen worker.
-#[derive(Default)]
+/// One screen's panel, shared between its window, the panel thread, and its screen worker.
 pub struct Shared {
+    size: Size,
     config: Mutex<Config>,
     rendered: Mutex<Rendered>,
     readings: Mutex<Option<Readings>>,
@@ -1152,6 +1172,21 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn new(model: Model) -> Self {
+        Self {
+            size: model.size(),
+            config: Mutex::default(),
+            rendered: Mutex::default(),
+            readings: Mutex::default(),
+            animated: AtomicBool::new(false),
+        }
+    }
+
+    /// The size every picture for this screen is drawn at.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
     pub fn configure(&self, config: Config) {
         *self
             .config
@@ -1170,8 +1205,7 @@ impl Shared {
         self.config
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .picture
-            .is_some()
+            .draws_on_picture()
     }
 
     pub fn rendered(&self) -> Rendered {
@@ -1194,94 +1228,139 @@ impl Shared {
     }
 }
 
-/// Sample and draw once a second while anything needs it. A dashboard that
+/// Every screen the panel thread draws for.
+static SCREENS: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
+
+/// Have the panel thread draw for one more screen. The first call starts the thread.
+pub fn register(shared: Arc<Shared>) {
+    let mut screens = SCREENS.lock().unwrap_or_else(|poison| poison.into_inner());
+    let first = screens.is_empty();
+    screens.push(shared);
+    if first {
+        thread::spawn(panel_loop);
+    }
+}
+
+/// A screen's last background, kept so it is only redrawn when it changes.
+#[derive(Default)]
+struct Cache {
+    version: u64,
+    glow: Option<(Backdrop, Vec<f32>)>,
+    background: Option<(Background, RgbaImage)>,
+}
+
+/// Sample and draw once a second while any screen needs it. A dashboard that
 /// plays a moving lighting effect is drawn every `EFFECT_FRAME` instead, from
-/// the same readings until the next sample.
-pub fn spawn(shared: Arc<Shared>) {
-    thread::spawn(move || {
-        let mut sampler = Sampler::default();
-        let mut version = 0u64;
-        let mut glow: Option<(Backdrop, Vec<f32>)> = None;
-        let mut background: Option<(Background, RgbaImage)> = None;
-        let mut sampled: Option<(Instant, Readings)> = None;
-        loop {
-            let began = Instant::now();
-            let config = shared.config();
-            let on_picture = config
-                .picture
-                .as_ref()
-                .is_some_and(|widgets| !widgets.is_empty());
-            let drawing = on_picture || config.dashboard.is_some();
-            let effect = config
-                .dashboard
-                .as_ref()
-                .filter(|layout| layout.background.follow_effect)
-                .and_then(|_| live_effect())
-                .and_then(|view| view.frame());
-            let animated = effect.as_ref().is_some_and(EffectFrame::animated);
-            shared.animated.store(animated, Ordering::Relaxed);
-            if drawing || config.window_open {
-                // A little early counts as due, so sleeping a whole interval never skips a sample.
-                let due = sampled.as_ref().is_none_or(|(at, _)| {
-                    at.elapsed() + Duration::from_millis(50) >= stats::INTERVAL
-                });
-                if due {
-                    sampled = Some((began, sampler.sample()));
+/// the same readings until the next sample. Every screen draws from the same
+/// sample, so the sensors are read once however many screens there are.
+fn panel_loop() {
+    let mut sampler = Sampler::default();
+    let mut caches: Vec<Cache> = Vec::new();
+    let mut sampled: Option<(Instant, Readings)> = None;
+    loop {
+        let began = Instant::now();
+        let screens = SCREENS.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+        caches.resize_with(screens.len(), Cache::default);
+        let configs: Vec<Config> = screens.iter().map(|screen| screen.config()).collect();
+        let effect = configs
+            .iter()
+            .any(|config| config.dashboard.as_ref().is_some_and(|layout| layout.background.follow_effect))
+            .then(live_effect)
+            .flatten()
+            .and_then(|view| view.frame());
+        let animated = effect.as_ref().is_some_and(EffectFrame::animated);
+        let mut any_animated = false;
+        if configs.iter().any(|config| config.drawing() || config.window_open) {
+            // A little early counts as due, so sleeping a whole interval never skips a sample.
+            let due = sampled.as_ref().is_none_or(|(at, _)| {
+                at.elapsed() + Duration::from_millis(50) >= stats::INTERVAL
+            });
+            if due {
+                sampled = Some((began, sampler.sample()));
+            }
+            let (_, sample) = sampled.as_ref().expect("sampled above");
+            for ((screen, config), cache) in screens.iter().zip(&configs).zip(&mut caches) {
+                let follows = config.dashboard.as_ref().is_some_and(|layout| layout.background.follow_effect);
+                let screen_effect = effect.as_ref().filter(|_| follows);
+                let screen_animated = animated && follows;
+                screen.animated.store(screen_animated, Ordering::Relaxed);
+                any_animated |= screen_animated;
+                if !(config.drawing() || config.window_open) {
+                    continue;
                 }
-                let (_, readings) = sampled.as_mut().expect("sampled above");
+                let mut readings = sample.clone();
                 readings.fahrenheit = config.fahrenheit;
-                let readings = readings.clone();
-                if drawing && (due || animated) {
-                    version += 1;
-                    let overlay = if due {
-                        config
-                            .picture
-                            .as_ref()
-                            .filter(|widgets| !widgets.is_empty())
-                            .map(|widgets| Arc::new(overlay(&readings, widgets)))
-                    } else {
-                        shared.rendered().overlay
-                    };
-                    let dashboard = config.dashboard.as_ref().and_then(|layout| {
-                        if let Some(effect) = &effect {
-                            return encode(&dashboard_on_effect(&readings, layout, effect)).map(Arc::new);
-                        }
-                        let style = layout.background.style;
-                        if glow.as_ref().is_none_or(|(drawn, _)| *drawn != style) {
-                            glow = Some((style, glow_mask(style)));
-                        }
-                        let (_, mask) = glow.as_ref()?;
-                        if background
-                            .as_ref()
-                            .is_none_or(|(drawn, _)| *drawn != layout.background)
-                        {
-                            background =
-                                Some((layout.background, backdrop_from(mask, layout.background.color)));
-                        }
-                        let (_, image) = background.as_ref()?;
-                        encode(&dashboard(&readings, layout, image)).map(Arc::new)
-                    });
-                    *shared
-                        .rendered
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner()) = Rendered {
-                        version,
-                        overlay,
-                        dashboard,
-                    };
+                if config.drawing() && (due || screen_animated) {
+                    draw_screen(screen, config, cache, &readings, screen_effect, due);
                 }
-                *shared
+                *screen
                     .readings
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner()) = Some(readings);
             }
-            if animated {
-                thread::sleep(EFFECT_FRAME.saturating_sub(began.elapsed()).max(Duration::from_millis(10)));
-            } else {
-                thread::sleep(stats::INTERVAL);
+        } else {
+            for screen in &screens {
+                screen.animated.store(false, Ordering::Relaxed);
             }
         }
+        if any_animated {
+            thread::sleep(EFFECT_FRAME.saturating_sub(began.elapsed()).max(Duration::from_millis(10)));
+        } else {
+            thread::sleep(stats::INTERVAL);
+        }
+    }
+}
+
+/// Draw one screen's overlay and dashboard from `readings`. `due` is a fresh sample;
+/// without one only a moving effect needs a new dashboard, and the overlay stays.
+fn draw_screen(
+    screen: &Shared,
+    config: &Config,
+    cache: &mut Cache,
+    readings: &Readings,
+    effect: Option<&EffectFrame>,
+    due: bool,
+) {
+    let size = screen.size;
+    cache.version += 1;
+    let overlay = if due {
+        config
+            .picture
+            .as_ref()
+            .filter(|widgets| !widgets.is_empty())
+            .map(|widgets| Arc::new(overlay(readings, widgets, size)))
+    } else {
+        screen.rendered().overlay
+    };
+    let dashboard = config.dashboard.as_ref().and_then(|layout| {
+        let mut layout = layout.clone();
+        layout.size = size;
+        if let Some(effect) = effect {
+            return encode(&dashboard_on_effect(readings, &layout, effect)).map(Arc::new);
+        }
+        let style = layout.background.style;
+        if cache.glow.as_ref().is_none_or(|(drawn, _)| *drawn != style) {
+            cache.glow = Some((style, glow_mask(style, size)));
+        }
+        let (_, mask) = cache.glow.as_ref()?;
+        if cache
+            .background
+            .as_ref()
+            .is_none_or(|(drawn, _)| *drawn != layout.background)
+        {
+            cache.background = Some((layout.background, backdrop_from(mask, layout.background.color, size)));
+        }
+        let (_, image) = cache.background.as_ref()?;
+        encode(&dashboard(readings, &layout, image)).map(Arc::new)
     });
+    *screen
+        .rendered
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Rendered {
+        version: cache.version,
+        overlay,
+        dashboard,
+    };
 }
 
 /// Turns the frames the worker is about to send into frames with the panel on
@@ -1312,7 +1391,7 @@ impl Composer {
             }
         }
         let mut picture = image::load_from_memory(base).ok()?.to_rgb8();
-        if picture.dimensions() != (SIZE, SIZE) {
+        if picture.dimensions() != overlay.dimensions() {
             return None;
         }
         compose(&mut picture, &overlay);
@@ -1326,6 +1405,9 @@ impl Composer {
 mod tests {
     use super::*;
     use crate::layout::{self, Widget};
+
+    const PUMP: Size = Size::new(720.0, 720.0);
+    const CASE: Size = Size::new(1920.0, 462.0);
 
     fn sample() -> Readings {
         let mut readings = Readings::default();
@@ -1371,13 +1453,18 @@ mod tests {
         let primary = config.params.primary;
         let engine = Engine::start(Vec::new(), config);
         let frame = engine.effect_view().frame().expect("lights are on");
-        let image = effect_backdrop(&frame);
+        let image = effect_backdrop(&frame, PUMP);
         for (x, y) in [(0, 0), (360, 360), (719, 719), (13, 700)] {
             assert_eq!(image.get_pixel(x, y).0, [primary.r, primary.g, primary.b, 255]);
         }
+        let wide = effect_backdrop(&frame, CASE);
+        assert_eq!(wide.dimensions(), (1920, 462));
+        for (x, y) in [(0, 0), (1919, 461), (960, 231)] {
+            assert_eq!(wide.get_pixel(x, y).0, [primary.r, primary.g, primary.b, 255]);
+        }
 
         // Every effect fills the whole screen without a seam, and one frame fits well inside `EFFECT_FRAME`.
-        let mut layout = layout::arrange_dashboard(&stats::ALL[..8], Background::default());
+        let mut layout = layout::arrange_dashboard(&stats::ALL[..8], Background::default(), PUMP);
         if let Some(saved) = std::env::var_os("COOLWAVE_EFFECT_LAYOUT") {
             layout = serde_json::from_slice(&std::fs::read(saved).expect("reads")).expect("a layout");
         }
@@ -1402,9 +1489,9 @@ mod tests {
     fn widgets_only_paint_inside_their_box() {
         for style in Style::ALL {
             for backdrop in [false, true] {
-                let mut widget = Widget::new(Metric::CpuUsage, style, 360.0, 360.0);
+                let mut widget = Widget::new(Metric::CpuUsage, style, 360.0, 360.0, PUMP);
                 widget.backdrop = backdrop;
-                let image = overlay(&sample(), &[widget.clone()]);
+                let image = overlay(&sample(), &[widget.clone()], PUMP);
                 let mut painted = 0;
                 for (x, y, pixel) in image.enumerate_pixels() {
                     if pixel[3] == 0 {
@@ -1427,9 +1514,9 @@ mod tests {
 
     #[test]
     fn a_gauge_fills_with_the_reading() {
-        let mut widget = Widget::new(Metric::CpuUsage, Style::Ring, 360.0, 360.0);
+        let mut widget = Widget::new(Metric::CpuUsage, Style::Ring, 360.0, 360.0, PUMP);
         widget.caption = false;
-        let image = overlay(&sample(), &[widget.clone()]);
+        let image = overlay(&sample(), &[widget.clone()], PUMP);
         let color = Rgba([widget.color[0], widget.color[1], widget.color[2], 255]);
         let outer = widget.w / 2.0 - widget.w * 0.04;
         let radius = outer - outer * 0.11;
@@ -1448,18 +1535,28 @@ mod tests {
 
     #[test]
     fn overlay_leaves_the_rest_of_the_picture_clear() {
-        let layout = layout::arrange_band(&[Metric::CpuUsage, Metric::GpuTemp], false);
-        let overlay = overlay(&sample(), &layout.widgets);
+        let layout = layout::arrange_band(&[Metric::CpuUsage, Metric::GpuTemp], false, PUMP);
+        let overlay = overlay(&sample(), &layout.widgets, PUMP);
         assert_eq!(overlay.get_pixel(360, 100)[3], 0, "top is untouched");
         assert!(overlay.get_pixel(250, 690)[3] > 0, "band is at the bottom");
     }
 
     #[test]
     fn dashboard_draws_every_arrangement() {
-        for count in 0..=stats::ALL.len() {
-            let layout = layout::arrange_dashboard(&stats::ALL[..count], Background::default());
-            let image = dashboard(&sample(), &layout, &backdrop(layout.background));
-            assert_eq!(image.dimensions(), (SIZE, SIZE));
+        for size in [PUMP, CASE] {
+            for count in 0..=stats::ALL.len() {
+                let layout = layout::arrange_dashboard(&stats::ALL[..count], Background::default(), size);
+                let image = dashboard(&sample(), &layout, &backdrop(layout.background, size));
+                assert_eq!(image.dimensions(), (size.w as u32, size.h as u32));
+            }
+        }
+        if let Some(folder) = std::env::var_os("COOLWAVE_CASE_SHOTS").map(std::path::PathBuf::from) {
+            let layout = layout::arrange_dashboard(&stats::ALL, Background::default(), CASE);
+            dashboard(&sample(), &layout, &backdrop(layout.background, CASE)).save(folder.join("case-dashboard.png")).expect("saves");
+            let band = layout::arrange_band(&stats::ALL[..8], false, CASE);
+            let mut picture = RgbImage::from_pixel(1920, 462, Rgb([40, 70, 110]));
+            compose(&mut picture, &overlay(&sample(), &band.widgets, CASE));
+            picture.save(folder.join("case-band.png")).expect("saves");
         }
     }
 
@@ -1468,16 +1565,16 @@ mod tests {
         let plain = backdrop(Background {
             style: Backdrop::Plain,
             ..Background::default()
-        });
+        }, PUMP);
         assert_eq!(plain.get_pixel(560, 600), plain.get_pixel(0, 0));
-        let glow = backdrop(Background::default());
+        let glow = backdrop(Background::default(), PUMP);
         assert!(glow.get_pixel(560, 600)[0] > glow.get_pixel(0, 0)[0]);
     }
 
     #[test]
     fn compose_keeps_pixels_under_clear_overlay() {
-        let mut picture = RgbImage::from_pixel(SIZE, SIZE, Rgb([10, 200, 30]));
-        let mut overlay = RgbaImage::new(SIZE, SIZE);
+        let mut picture = RgbImage::from_pixel(720, 720, Rgb([10, 200, 30]));
+        let mut overlay = RgbaImage::new(720, 720);
         overlay.put_pixel(5, 5, Rgba([255, 255, 255, 255]));
         compose(&mut picture, &overlay);
         assert_eq!(picture.get_pixel(0, 0), &Rgb([10, 200, 30]));

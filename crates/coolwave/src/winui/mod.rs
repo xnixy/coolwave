@@ -19,6 +19,7 @@ mod window;
 
 use self::core::{Core, Shared, preview};
 use coolwave_core::effects::Effect;
+use coolwave_pump::model::Model;
 use coolwave_pump::{PumpCore, PumpHandle};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -75,6 +76,8 @@ pub(crate) fn icon_file() -> &'static str {
 pub struct WindowInput {
     pub core: Shared,
     pub pump: PumpHandle,
+    /// The case screen's page, once one has been plugged in.
+    pub case: Option<PumpHandle>,
     pub revision: u64,
     pub quit: Callback<()>,
 }
@@ -83,6 +86,7 @@ pub struct WindowInput {
 struct Coolwave {
     core: Shared,
     pump: PumpHandle,
+    case: Option<PumpHandle>,
     bridge: bridge::Bridge,
     /// Started at sign-in: lives in the tray whatever the setting says.
     started_in_tray: bool,
@@ -107,10 +111,12 @@ impl Coolwave {
 
     fn tick(&mut self) {
         let open = self.core.0.borrow().window_open;
-        let mut pump = self.pump.0.borrow_mut();
-        pump.tick(open);
-        let waiting = pump.waiting();
-        drop(pump);
+        let mut waiting = false;
+        for screen in std::iter::once(&self.pump).chain(self.case.as_ref()) {
+            let mut screen = screen.0.borrow_mut();
+            screen.tick(open);
+            waiting |= screen.waiting();
+        }
         if self.saved_at.elapsed() >= SAVE_EVERY {
             self.saved_at = Instant::now();
             self.core.0.borrow_mut().save();
@@ -165,12 +171,15 @@ impl Application for Coolwave {
     fn create(in_tray: &bool, context: &ApplicationContext<Self>) -> Self {
         let bridge = bridge::Bridge::start(context.sender()).expect("the hidden window for the app's clock");
         let core = Shared(Rc::new(RefCell::new(Core::start())));
-        let pump = PumpHandle::new(PumpCore::new(Arc::new(bridge::ask_to_show)));
+        let pump = PumpHandle::new(PumpCore::new(Model::Pump, Arc::new(bridge::ask_to_show)));
+        let case = Model::Case
+            .wanted()
+            .then(|| PumpHandle::new(PumpCore::new(Model::Case, Arc::new(bridge::ask_to_show))));
         if !*in_tray || bridge.take_early_show() {
             context.show_window("main");
         }
         bridge.tick_every(TICK_BUSY_MS);
-        Self { core, pump, bridge, started_in_tray: *in_tray, revision: 0, saved_at: Instant::now() }
+        Self { core, pump, case, bridge, started_in_tray: *in_tray, revision: 0, saved_at: Instant::now() }
     }
 
     fn update(&mut self, message: AppMessage, context: &ApplicationContext<Self>) {
@@ -202,7 +211,11 @@ impl Application for Coolwave {
     fn view(&self, _input: &bool, context: &ApplicationViewContext<Self>) -> ApplicationView {
         let view = ApplicationView::new().window::<window::MainWindow>(
             "main",
-            WindowInput { core: self.core.clone(), pump: self.pump.clone(), revision: self.revision, quit: context.message(AppMessage::Quit) },
+            WindowInput {
+                core: self.core.clone(),
+                pump: self.pump.clone(),
+                case: self.case.clone(),
+                revision: self.revision, quit: context.message(AppMessage::Quit) },
         );
         if !self.keeps_to_tray() {
             return view;

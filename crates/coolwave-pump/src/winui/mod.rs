@@ -1,4 +1,4 @@
-//! The pump screen page of the WinUI window. What the buttons do lives in
+//! A screen's page of the WinUI window (the pump's or the case screen's). What the buttons do lives in
 //! `engine::Controller`; this draws its state and passes the clicks on.
 //!
 //! The controller outlives the window: Coolwave keeps it in [`PumpCore`], ticks it from its own
@@ -12,6 +12,7 @@ mod show;
 
 use crate::engine::{demo, Controller};
 use crate::layout::{self, Layout};
+use crate::model::Model;
 use crate::session::Setting;
 use crate::settings::{Settings, Source};
 use crate::stats::{self, Metric};
@@ -51,9 +52,13 @@ pub struct PumpCore {
 }
 
 impl PumpCore {
-    /// Starts the pump screen worker and reads the pump.
-    pub fn new(wake: Wake) -> Self {
-        Self { core: Controller::new(wake), preview: None, previews: 0 }
+    /// Starts the worker for one screen and reads it.
+    pub fn new(model: Model, wake: Wake) -> Self {
+        Self { core: Controller::new(model, wake), preview: None, previews: 0 }
+    }
+
+    pub fn model(&self) -> Model {
+        self.core.model
     }
 
     /// The periodic work: finished jobs, a new preview, what the stats panel draws. Runs while
@@ -170,6 +175,7 @@ enum Redraw {
 
 /// The page.
 pub struct PumpPage {
+    pub(crate) model: Model,
     pub(crate) tab: Tab,
     /// The source whose controls the Show tab has open. What the pump shows is `settings.source`.
     pub(crate) source_tab: Source,
@@ -177,7 +183,7 @@ pub struct PumpPage {
     /// The live screens: the dashboard's and the one over the picture.
     pub(crate) frames: [Frames; 2],
     backdrop: Option<parts::Cached<layout::Background, image::RgbaImage>>,
-    picture: Option<parts::Cached<(u64, (u32, u32, u32)), image::RgbImage>>,
+    picture: Option<parts::Cached<(u64, crate::media::Region), image::RgbImage>>,
     /// Where the pointer was in the crop view, while the square is dragged.
     pub(crate) crop_drag: Option<(f64, f64)>,
     /// A file dialog is open.
@@ -232,6 +238,7 @@ impl Component for PumpPage {
     fn create(input: &PumpInput, _context: &ComponentContext<Self>) -> Self {
         let source_tab = input.pump.0.borrow().core.settings.source;
         let mut page = Self {
+            model: input.pump.0.borrow().core.model,
             tab: Tab::from_env().unwrap_or(Tab::Show),
             source_tab,
             editor: Editor::new(),
@@ -466,14 +473,27 @@ impl Component for PumpPage {
                 context.callback(|text: Option<Rc<str>>| Message::Tab(text.map(|text| text.to_string()))),
             );
         let mut parts: Vec<View> = vec![
-            page_header_with("Pump screen", "The 720 x 720 screen on the ROG Strix LC IV.", connection_pill(core)),
+            page_header_with(
+                core.model.title(),
+                &format!(
+                    "The {} x {} screen on the {}.",
+                    core.model.width(),
+                    core.model.height(),
+                    core.model.device()
+                ),
+                connection_pill(core),
+            ),
             tabs.into(),
         ];
         if core.asus_running {
             parts.push(
                 banner(
                     InfoBarSeverity::Warning,
-                    "Quit ROG STRIX LC & SLC IV Series. It is holding the pump's USB connection.",
+                    &format!(
+                        "Quit {}. It is holding the {}'s USB connection.",
+                        core.model.asus_app(),
+                        core.model.noun()
+                    ),
                 )
                 .into(),
             );
@@ -496,7 +516,7 @@ impl PumpPage {
             Canvas::Dashboard => settings.dashboard_layout.clone(),
             Canvas::Picture => settings.picture_layout.clone(),
         }
-        .unwrap_or_default()
+        .unwrap_or_else(|| settings.blank_layout())
     }
 
     /// The screen this page shows right now, if any: the editor's, or the dashboard preview.
@@ -543,7 +563,7 @@ impl PumpPage {
             (Canvas::Dashboard, _) => parts::BaseKey::Backdrop(layout.background),
             (Canvas::Picture, Some(preview)) => {
                 let (width, height) = (preview.pixels.width(), preview.pixels.height());
-                parts::BaseKey::Picture(preview.id, pump.core.crop().square(width, height))
+                parts::BaseKey::Picture(preview.id, pump.core.crop().region(width, height))
             }
             (Canvas::Picture, None) => parts::BaseKey::Empty,
         };
@@ -553,27 +573,29 @@ impl PumpPage {
     /// The same drawing the pump gets: the background or the cropped picture, with the widgets.
     fn render(&mut self, pump: &PumpCore, canvas: Canvas, key: parts::FrameKey) {
         let readings = pump.core.stats.readings().unwrap_or_default();
+        let size = pump.core.model.size();
         let picture = match &key.base {
             parts::BaseKey::Backdrop(background) => {
-                let backdrop = parts::backdrop_of(&mut self.backdrop, *background);
-                crate::panel::dashboard(&readings, &Layout { widgets: key.widgets.clone(), background: *background }, &backdrop)
+                let backdrop = parts::backdrop_of(&mut self.backdrop, *background, size);
+                let layout = Layout { widgets: key.widgets.clone(), background: *background, size };
+                crate::panel::dashboard(&readings, &layout, &backdrop)
             }
-            parts::BaseKey::Picture(id, square) => {
-                let wanted = (*id, *square);
+            parts::BaseKey::Picture(id, region) => {
+                let wanted = (*id, *region);
                 if self.picture.as_ref().is_none_or(|cached| cached.key != wanted) {
                     let Some(preview) = &pump.preview else { return };
                     self.picture = Some(parts::Cached {
                         key: wanted,
-                        value: Rc::new(parts::crop_to_screen(&preview.pixels, *square)),
+                        value: Rc::new(parts::crop_to_screen(&preview.pixels, *region, size)),
                     });
                 }
                 let mut picture = (*self.picture.as_ref().expect("made above").value).clone();
-                crate::panel::compose(&mut picture, &crate::panel::overlay(&readings, &key.widgets));
+                crate::panel::compose(&mut picture, &crate::panel::overlay(&readings, &key.widgets, size));
                 picture
             }
             parts::BaseKey::Empty => {
-                let mut picture = parts::plain_screen(parts::EMPTY_SCREEN);
-                crate::panel::compose(&mut picture, &crate::panel::overlay(&readings, &key.widgets));
+                let mut picture = parts::plain_screen(parts::EMPTY_SCREEN, size);
+                crate::panel::compose(&mut picture, &crate::panel::overlay(&readings, &key.widgets, size));
                 picture
             }
         };
@@ -590,7 +612,7 @@ impl PumpPage {
 fn connection_pill(core: &Controller) -> View {
     let screen_off = core.snapshot.as_ref().is_some_and(|shot| !shot.screen_on);
     let (text, tone) = if demo() {
-        ("Preview, no pump", Tone::Quiet)
+        ("Preview, no screen", Tone::Quiet)
     } else if core.asus_running {
         ("ASUS app is open", Tone::Caution)
     } else if screen_off {

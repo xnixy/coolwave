@@ -1,4 +1,4 @@
-//! The Show page: what the pump screen shows, and the controls for each.
+//! The Show page: what the screen shows, and the controls for each.
 
 use super::paint::{self, Canvas};
 use super::{label, linked, slider, Ui};
@@ -13,15 +13,17 @@ const CROP_SIDE: f64 = 300.0;
 
 pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     let page = adw::PreferencesPage::new();
+    let noun = ui.model.noun();
+    let own = ui.model.own_animation();
 
     let choose = adw::PreferencesGroup::builder()
-        .title("What the pump shows")
+        .title(format!("What the {noun} shows"))
         .description("It keeps playing while this app runs in the tray.")
         .build();
     let (tabs, buttons) = linked(&[
         (Source::Picture, "Photo or video"),
         (Source::Dashboard, "Stats dashboard"),
-        (Source::Animation, "Pump animation"),
+        (Source::Animation, own),
     ]);
     tabs.set_halign(gtk::Align::Start);
     tabs.set_margin_bottom(6);
@@ -53,9 +55,9 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
             let text = match source {
                 Source::Picture => "Photo or video",
                 Source::Dashboard => "Stats dashboard",
-                Source::Animation => "Pump animation",
+                Source::Animation => own,
             };
-            // A check mark on the one the pump is showing.
+            // A check mark on the one the screen is showing.
             let text = if *source == live {
                 format!("✓ {text}")
             } else {
@@ -81,7 +83,10 @@ fn live_or_button(
     let button = gtk::Button::with_label(text);
     button.add_css_class("suggested-action");
     button.add_css_class("pill");
-    let live = label("On the pump now", &["success", "heading"]);
+    let live = label(
+        &format!("On the {} now", ui.model.noun()),
+        &["success", "heading"],
+    );
     live.set_wrap(false);
     row.append(&button);
     row.append(&live);
@@ -102,7 +107,10 @@ fn live_or_button(
 fn picture_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Photo or video")
-        .description("Any picture, GIF, or short clip, cropped to the square screen.")
+        .description(format!(
+            "Any picture, GIF, or short clip, cropped to the {} screen.",
+            ui.model.shape()
+        ))
         .build();
 
     // The crop square over the picture. Dragging it moves the crop.
@@ -143,9 +151,9 @@ fn picture_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
                 core.source_width.max(1) as f64,
                 core.source_height.max(1) as f64,
             );
-            let (side, _, _) = core.crop().square(width as u32, height as u32);
-            let max_x = (width - side as f64).max(1.0);
-            let max_y = (height - side as f64).max(1.0);
+            let (w, h, _, _) = core.crop().region(width as u32, height as u32);
+            let max_x = (width - w as f64).max(1.0);
+            let max_y = (height - h as f64).max(1.0);
             let (x0, y0) = start.get();
             core.pan_x = (x0 + (dx / (max_x * sx) * 2.0) as f32).clamp(-1.0, 1.0);
             core.pan_y = (y0 + (dy / (max_y * sy) * 2.0) as f32).clamp(-1.0, 1.0);
@@ -168,7 +176,7 @@ fn picture_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
         });
     }
     crop.add_controller(click);
-    let crop_hint = label("Drag the square to crop.", &["dim-label", "caption"]);
+    let crop_hint = label("Drag the frame to crop.", &["dim-label", "caption"]);
     crop_hint.set_halign(gtk::Align::Center);
     crop_hint.set_xalign(0.5);
     let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -255,7 +263,8 @@ fn picture_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     actions.set_margin_top(18);
-    actions.append(&live_or_button(ui, Source::Picture, "Show on pump", |ui| {
+    let show_on = format!("Show on {}", ui.model.noun());
+    actions.append(&live_or_button(ui, Source::Picture, &show_on, |ui| {
         ui.act(|core| core.send_chosen());
     }));
     let stop = gtk::Button::with_label("Stop video");
@@ -281,7 +290,7 @@ fn picture_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
     actions.append(&reset);
     group.add(&actions);
     let note = label(
-        "Crop and zoom apply the next time you press Show on pump.",
+        &format!("Crop and zoom apply the next time you press {show_on}."),
         &["dim-label", "caption"],
     );
     note.set_margin_top(8);
@@ -383,14 +392,14 @@ fn draw_crop(ui: &Ui, cr: &gtk::cairo::Context, width: i32, height: i32) {
     cr.source().set_filter(gtk::cairo::Filter::Good);
     let _ = cr.paint();
     let _ = cr.restore();
-    let (side, x, y) = core.crop().square(core.source_width, core.source_height);
+    let (rw, rh, x, y) = core.crop().region(core.source_width, core.source_height);
     let sx = w / core.source_width as f64;
     let sy = h / core.source_height as f64;
     let (cx, cy, cw, ch) = (
         left + x as f64 * sx,
         top + y as f64 * sy,
-        side as f64 * sx,
-        side as f64 * sy,
+        rw as f64 * sx,
+        rh as f64 * sy,
     );
     // Shade what the crop leaves out.
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
@@ -446,8 +455,10 @@ fn dashboard_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
         )
         .build();
     let preview = gtk::DrawingArea::new();
-    preview.set_content_width(260);
-    preview.set_content_height(260);
+    let size = ui.model.size();
+    let preview_w = if size.wide() { 520 } else { 260 };
+    preview.set_content_width(preview_w);
+    preview.set_content_height((preview_w as f32 * size.h / size.w).round() as i32 + 12);
     preview.set_halign(gtk::Align::Start);
     preview.set_margin_top(6);
     preview.set_margin_bottom(12);
@@ -458,7 +469,7 @@ fn dashboard_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
             let readings = ui.core.borrow().stats.readings();
             ui.painter.borrow_mut().screen(
                 cr,
-                paint::square_in(width, height),
+                paint::screen_in(width, height, ui.model.size()),
                 Canvas::Dashboard,
                 &layout,
                 readings.as_ref(),
@@ -472,7 +483,7 @@ fn dashboard_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
     actions.append(&live_or_button(
         ui,
         Source::Dashboard,
-        "Show dashboard on pump",
+        &format!("Show dashboard on {}", ui.model.noun()),
         |ui| {
             ui.act(|core| core.show_dashboard());
         },
@@ -489,14 +500,17 @@ fn dashboard_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
 }
 
 fn animation_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
+    let noun = ui.model.noun();
+    let own = ui.model.own_animation();
     let group = adw::PreferencesGroup::builder()
-        .title("Pump animation")
-        .description(
-            "The animation stored in the pump. Nothing is sent from this computer, so it \
-             keeps playing after this app quits.",
-        )
+        .title(own)
+        .description(format!(
+            "The animation stored in the {noun}. Nothing is sent from this computer, so it \
+             keeps playing after this app quits."
+        ))
         .build();
-    let actions = live_or_button(ui, Source::Animation, "Show pump animation", |ui| {
+    let show = format!("Show {}", own.to_lowercase());
+    let actions = live_or_button(ui, Source::Animation, &show, |ui| {
         ui.act(|core| core.show_animation());
     });
     actions.set_margin_top(6);

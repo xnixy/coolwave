@@ -1,15 +1,15 @@
-//! The Widgets tab: a live preview of the pump screen where readings are dragged into place,
+//! The Widgets tab: a live preview of the screen where readings are dragged into place,
 //! resized from a corner and styled from the side panel, with undo and saving.
 //!
-//! The screen is drawn at the pump's own 720 points inside a Viewbox, so pointer positions and
-//! shapes on it are in screen pixels. The picture under the widgets is the same drawing the pump
-//! gets; what moves while you drag (outlines, the handle, guides) is drawn with WinUI's shapes.
+//! The screen is drawn at its own size in points (720 x 720 on the pump, 1920 x 462 on the case
+//! screen) inside a Viewbox, so pointer positions and shapes on it are in screen pixels. The
+//! picture under the widgets is the same drawing the screen gets; what moves while you drag (outlines, the handle, guides) is drawn with WinUI's shapes.
 
 use super::parts::{self, danger, label, labeled, switch_line};
 use super::{metric_label, metrics_of, missing_reason, Canvas, Message as PageMessage, PumpCore, PumpPage};
 use crate::edit::{self, Drag, Guide};
 use crate::engine::Controller;
-use crate::layout::{self, Backdrop, Layout, Style, Widget, SCREEN};
+use crate::layout::{self, Backdrop, Layout, Style, Widget};
 use crate::settings::{Settings, Source};
 use crate::stats::{self, Metric};
 use coolwave_ui::*;
@@ -22,8 +22,10 @@ pub const DRAG_FRAME: Duration = Duration::from_millis(60);
 /// How close to the selected widget's corner, in screen pixels, grabs the resize handle.
 const HANDLE: f32 = 22.0;
 const UNDO_LIMIT: usize = 60;
-/// The widest the editor's screen grows, and the column beside it.
+/// The widest the editor's screen grows, and the column beside it. A wide screen gets the
+/// whole width, with the side panels under it.
 const SCREEN_MAX: f64 = 640.0;
+const WIDE_SCREEN_MAX: f64 = 1200.0;
 const SIDE_COLUMN: f64 = 340.0;
 /// The two layouts, as the switch at the top lists them.
 const CANVASES: [(Canvas, &str); 2] = [(Canvas::Picture, "On your picture"), (Canvas::Dashboard, "Dashboard")];
@@ -108,8 +110,8 @@ impl Outcome {
 
 fn layout_mut(settings: &mut Settings, canvas: Canvas) -> &mut Layout {
     match canvas {
-        Canvas::Dashboard => settings.dashboard_layout.get_or_insert_with(Layout::default),
-        Canvas::Picture => settings.picture_layout.get_or_insert_with(Layout::default),
+        Canvas::Dashboard => settings.dashboard(),
+        Canvas::Picture => settings.picture(),
     }
 }
 
@@ -267,8 +269,8 @@ impl Editor {
                 let metrics = metrics_of(&layout.widgets);
                 let background = layout.background;
                 *layout = match canvas {
-                    Canvas::Dashboard => layout::arrange_dashboard(&metrics, background),
-                    Canvas::Picture => layout::arrange_band(&metrics, false),
+                    Canvas::Dashboard => layout::arrange_dashboard(&metrics, background, layout.size),
+                    Canvas::Picture => layout::arrange_band(&metrics, false, layout.size),
                 };
                 editor.selected = None;
                 true
@@ -281,9 +283,10 @@ impl Editor {
             }),
             Message::Style(Some(index)) => {
                 let style = Style::ALL[index.min(Style::ALL.len() - 1)];
+                let size = core.model.size();
                 self.edit_selected(core, |widget| {
                     if widget.style != style {
-                        widget.set_style(style);
+                        widget.set_style(style, size);
                     }
                 })
             }
@@ -297,13 +300,14 @@ impl Editor {
                 let Some(index) = self.selected else {
                     return Outcome::default();
                 };
-                let w = value.round().clamp(layout::MIN_SIZE as f64, SCREEN as f64) as f32;
+                let size = core.model.size();
+                let w = value.round().clamp(layout::MIN_SIZE as f64, size.w as f64) as f32;
                 let mut outcome = self.edit(core, false, |layout, _| {
                     let Some(widget) = layout.widgets.get_mut(index) else { return false };
                     if widget.w == w {
                         return false;
                     }
-                    edit::set_width(widget, w);
+                    edit::set_width(widget, w, size);
                     true
                 });
                 outcome.settle_later = outcome.redraw;
@@ -313,13 +317,14 @@ impl Editor {
                 let Some(index) = self.selected else {
                     return Outcome::default();
                 };
-                let h = value.round().clamp(layout::MIN_SIZE as f64, SCREEN as f64) as f32;
+                let size = core.model.size();
+                let h = value.round().clamp(layout::MIN_SIZE as f64, size.h as f64) as f32;
                 let mut outcome = self.edit(core, false, |layout, _| {
                     let Some(widget) = layout.widgets.get_mut(index) else { return false };
                     if widget.h == h {
                         return false;
                     }
-                    edit::set_height(widget, h);
+                    edit::set_height(widget, h, size);
                     true
                 });
                 outcome.settle_later = outcome.redraw;
@@ -336,11 +341,17 @@ impl Editor {
             Message::Color(color) => self.edit_selected(core, |widget| widget.color = color),
             Message::Caption(on) => self.edit_selected(core, |widget| widget.caption = on),
             Message::Backdrop(on) => self.edit_selected(core, |widget| widget.backdrop = on),
-            Message::Center => self.edit_selected(core, |widget| {
-                widget.x = (SCREEN - widget.w) / 2.0;
-                widget.y = (SCREEN - widget.h) / 2.0;
-            }),
-            Message::CenterAcross => self.edit_selected(core, |widget| widget.x = (SCREEN - widget.w) / 2.0),
+            Message::Center => {
+                let size = core.model.size();
+                self.edit_selected(core, |widget| {
+                    widget.x = (size.w - widget.w) / 2.0;
+                    widget.y = (size.h - widget.h) / 2.0;
+                })
+            }
+            Message::CenterAcross => {
+                let size = core.model.size();
+                self.edit_selected(core, |widget| widget.x = (size.w - widget.w) / 2.0)
+            }
             Message::Duplicate => self.reorder(core, edit::duplicate),
             Message::Front => self.reorder(core, edit::bring_to_front),
             Message::Back => self.reorder(core, edit::send_to_back),
@@ -389,7 +400,7 @@ impl Editor {
                         (Canvas::Dashboard, false) => Style::Tile,
                         (Canvas::Picture, false) => Style::Text,
                     };
-                    let mut widget = Widget::new(metric, style, cx, cy);
+                    let mut widget = Widget::new(metric, style, cx, cy, layout.size);
                     widget.backdrop = canvas == Canvas::Picture;
                     layout.widgets.push(widget);
                     editor.selected = Some(layout.widgets.len() - 1);
@@ -486,10 +497,11 @@ impl PumpPage {
                     .on_selection_changed(context.callback(|index| PageMessage::Editor(Message::Canvas(index)))),
             ),
         );
+        let wide = layout.size.wide();
         let screen_card = padded_card(
             StackPanel::new().spacing(14.0).children((self.editor_screen(pump, &layout, context), self.toolbar(&layout, context))),
         )
-        .max_width(SCREEN_MAX + 40.0)
+        .max_width(if wide { WIDE_SCREEN_MAX } else { SCREEN_MAX } + 40.0)
         .horizontal_alignment(HorizontalAlignment::Left);
         let mut side: Vec<View> = vec![self.inspector(&layout, readings.as_ref(), context)];
         if canvas == Canvas::Dashboard {
@@ -500,20 +512,44 @@ impl PumpPage {
         if let Some(banner) = self.canvas_banner(core, context) {
             parts.push(banner);
         }
-        parts.push(
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Pixel(SIDE_COLUMN)])
-                .column_spacing(12.0)
-                .children((
-                    Border::new().vertical_alignment(VerticalAlignment::Top).content(screen_card),
-                    StackPanel::new().grid_column(1).spacing(12.0).children(side),
-                ))
-                .into(),
-        );
+        if wide {
+            // The screen across the top; the panels side by side under it.
+            parts.push(screen_card.into());
+            let count = side.len();
+            parts.push(
+                Grid::new()
+                    .columns((0..count).map(|_| GridLength::STAR))
+                    .column_spacing(12.0)
+                    .children(
+                        side.into_iter()
+                            .enumerate()
+                            .map(|(column, card)| {
+                                Border::new()
+                                    .grid_column(column as i32)
+                                    .vertical_alignment(VerticalAlignment::Top)
+                                    .content(card)
+                                    .into()
+                            })
+                            .collect::<Vec<View>>(),
+                    )
+                    .into(),
+            );
+        } else {
+            parts.push(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Pixel(SIDE_COLUMN)])
+                    .column_spacing(12.0)
+                    .children((
+                        Border::new().vertical_alignment(VerticalAlignment::Top).content(screen_card),
+                        StackPanel::new().grid_column(1).spacing(12.0).children(side),
+                    ))
+                    .into(),
+            );
+        }
         StackPanel::new().spacing(12.0).children(parts).into()
     }
 
-    /// Says when the screen being edited is not the one the pump shows.
+    /// Says when the screen being edited is not the one the screen shows.
     fn canvas_banner(&self, core: &Controller, context: &ViewContext<Self>) -> Option<View> {
         let source = core.settings.source;
         Some(match self.editor.canvas {
@@ -528,11 +564,15 @@ impl PumpPage {
                 ),
             ),
             Canvas::Picture if source != Source::Picture => {
-                parts::banner_with(InfoBarSeverity::Informational, "The pump is not showing your picture right now.", None)
+                parts::banner_with(
+                    InfoBarSeverity::Informational,
+                    &format!("The {} is not showing your picture right now.", core.model.noun()),
+                    None,
+                )
             }
             Canvas::Dashboard if source != Source::Dashboard => parts::banner_with(
                 InfoBarSeverity::Informational,
-                "The pump is not showing the dashboard right now.",
+                &format!("The {} is not showing the dashboard right now.", core.model.noun()),
                 Some(
                     Button::new()
                         .content("Show it")
@@ -642,15 +682,16 @@ impl PumpPage {
         }
         layers.push(self.marks(layout, selected).into());
 
+        let size = layout.size;
         let screen = Border::new()
-            .width(SCREEN as f64)
-            .height(SCREEN as f64)
+            .width(size.w as f64)
+            .height(size.h as f64)
             .background(Brush::Solid(Color::rgb(0, 0, 0)))
             .capture_pointer_on_press(true)
             .focus_on_pointer_release(true)
             .is_tab_stop(true)
             .pointer_cursor(cursor)
-            .automation_name("Pump screen layout")
+            .automation_name("Screen layout")
             .on_pointer_pressed(pressed)
             .on_pointer_moved(moved)
             .on_pointer_released(released)
@@ -658,7 +699,8 @@ impl PumpPage {
             .on_preview_key_down(keys)
             .content(Grid::new().children(layers))
             .menu(Menu::new(menu_items, context.callback(|key: Key| PageMessage::Editor(Message::Menu(key.as_str().unwrap_or_default().to_string())))));
-        parts::bezel(Viewbox::new().stretch(Stretch::Uniform).content(screen)).max_width(SCREEN_MAX).into()
+        let max = if size.wide() { WIDE_SCREEN_MAX } else { SCREEN_MAX };
+        parts::bezel(Viewbox::new().stretch(Stretch::Uniform).content(screen)).max_width(max).into()
     }
 
     /// Outlines, the resize handle, guides and the position tag, in screen pixels.
@@ -666,7 +708,8 @@ impl PumpPage {
         let mut shapes: Vec<View> = Vec::new();
         for (vertical, at) in &self.editor.guides {
             let at = *at as f64;
-            let (x1, y1, x2, y2) = if *vertical { (at, 0.0, at, SCREEN as f64) } else { (0.0, at, SCREEN as f64, at) };
+            let (w, h) = (layout.size.w as f64, layout.size.h as f64);
+            let (x1, y1, x2, y2) = if *vertical { (at, 0.0, at, h) } else { (0.0, at, w, at) };
             shapes.push(Line::new().x1(x1).y1(y1).x2(x2).y2(y2).stroke(Brush::Solid(parts::GUIDE)).stroke_thickness(2.0).into());
         }
         if let Hover::Widget(index) = self.editor.hover {
@@ -704,7 +747,7 @@ impl PumpPage {
                 );
             }
         }
-        windows_reactor::Canvas::new().width(SCREEN as f64).height(SCREEN as f64).children(shapes)
+        windows_reactor::Canvas::new().width(layout.size.w as f64).height(layout.size.h as f64).children(shapes)
     }
 
     /// Snap, undo, tidy up and clear, under the screen.
@@ -755,7 +798,8 @@ impl PumpPage {
             .into();
         };
         let ring = widget.style == Style::Ring;
-        let size = Range::new(layout::MIN_SIZE as f64, SCREEN as f64, 1.0);
+        let width_range = Range::new(layout::MIN_SIZE as f64, layout.size.w as f64, 1.0);
+        let height_range = Range::new(layout::MIN_SIZE as f64, layout.size.h as f64, 1.0);
         let value: View = match readings {
             Some(readings) => TextBlock::new()
                 .text(readings.text(widget.metric))
@@ -769,7 +813,7 @@ impl PumpPage {
             if ring { "Size" } else { "Width" },
             slider(
                 widget.w as f64,
-                size,
+                width_range,
                 format!("{:.0}", widget.w),
                 if ring { "Size" } else { "Width" },
                 true,
@@ -781,7 +825,7 @@ impl PumpPage {
                 "Height",
                 slider(
                     widget.h as f64,
-                    size,
+                    height_range,
                     format!("{:.0}", widget.h),
                     "Height",
                     true,

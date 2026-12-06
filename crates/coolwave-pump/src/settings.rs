@@ -2,6 +2,7 @@
 //! Saved options and the sign-in startup entry.
 
 use crate::layout::{self, Background, Layout};
+use crate::model::Model;
 use crate::stats::Metric;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,9 @@ pub struct Settings {
     pub picture_layout: Option<Layout>,
     /// Temperatures in °F instead of °C.
     pub fahrenheit: bool,
+    /// Which screen these settings are for, and so which file they live in.
+    #[serde(skip)]
+    pub model: Model,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,41 +92,60 @@ impl Default for Settings {
             dashboard_layout: None,
             picture_layout: None,
             fahrenheit: false,
+            model: Model::Pump,
         }
     }
 }
 
 impl Settings {
-    pub fn load() -> Self {
-        let path = settings_path();
+    pub fn load(model: Model) -> Self {
+        let path = settings_path(model);
         let mut settings: Self = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        settings.model = model;
         settings.fill_layouts();
         settings
     }
 
-    /// Lay out the readings picked before widgets could be moved, the way they were drawn.
+    /// Lay out the readings picked before widgets could be moved, the way they were
+    /// drawn, and fit both layouts to this screen.
     pub fn fill_layouts(&mut self) {
+        let size = self.model.size();
         if self.dashboard_layout.is_none() {
             self.dashboard_layout = Some(layout::arrange_dashboard(
                 &self.stats_items,
                 Background::default(),
+                size,
             ));
         }
         if self.picture_layout.is_none() {
             let at_top = self.stats_position == "top";
-            self.picture_layout = Some(layout::arrange_band(&self.stats_items, at_top));
+            self.picture_layout = Some(layout::arrange_band(&self.stats_items, at_top, size));
+        }
+        for layout in [&mut self.dashboard_layout, &mut self.picture_layout].into_iter().flatten() {
+            layout.fit(size);
         }
     }
 
     pub fn dashboard(&mut self) -> &mut Layout {
-        self.dashboard_layout.get_or_insert_with(Layout::default)
+        let size = self.model.size();
+        self.dashboard_layout.get_or_insert_with(|| Layout { size, ..Layout::default() })
+    }
+
+    pub fn picture(&mut self) -> &mut Layout {
+        let size = self.model.size();
+        self.picture_layout.get_or_insert_with(|| Layout { size, ..Layout::default() })
+    }
+
+    /// An empty layout for this screen, for a canvas that has none yet.
+    pub fn blank_layout(&self) -> Layout {
+        Layout { size: self.model.size(), ..Layout::default() }
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = settings_path();
+        let path = settings_path(self.model);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -131,11 +154,11 @@ impl Settings {
     }
 }
 
-/// Coolwave keeps the pump settings next to its own config. On first run the
-/// settings of the standalone strix-lc-screen app are copied over.
-pub fn settings_path() -> PathBuf {
-    let path = config_dir().join("coolwave").join("pump.json");
-    if !path.exists() {
+/// Coolwave keeps each screen's settings next to its own config. On first run the
+/// settings of the standalone strix-lc-screen app become the pump's.
+pub fn settings_path(model: Model) -> PathBuf {
+    let path = config_dir().join("coolwave").join(model.settings_file());
+    if model == Model::Pump && !path.exists() {
         let old = config_dir().join("strix-lc-screen").join("settings.json");
         if old.is_file() {
             if let Some(parent) = path.parent() {
@@ -309,10 +332,22 @@ mod tests {
         );
         let tiles = &settings.dashboard_layout.as_ref().unwrap().widgets;
         assert_eq!(tiles.len(), 3);
+        assert_eq!(settings.dashboard_layout.as_ref().unwrap().size, Model::Pump.size());
         // Saving drops the old fields, so the layouts win from then on.
         let saved = serde_json::to_string(&settings).unwrap();
         assert!(!saved.contains("stats_items"));
         assert!(saved.contains("dashboard_layout"));
+    }
+
+    #[test]
+    fn the_case_screen_lays_out_for_its_own_size() {
+        let mut settings = Settings { model: Model::Case, ..Settings::default() };
+        settings.fill_layouts();
+        let dashboard = settings.dashboard_layout.as_ref().unwrap();
+        assert_eq!(dashboard.size, Model::Case.size());
+        assert!(dashboard.widgets.iter().any(|widget| widget.x + widget.w > 1200.0), "uses the width");
+        assert!(dashboard.widgets.iter().all(|widget| widget.y + widget.h <= 462.0));
+        assert!(settings_path(Model::Case).ends_with("coolwave/case.json"));
     }
 
     #[test]

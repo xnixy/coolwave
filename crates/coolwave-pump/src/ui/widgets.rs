@@ -1,10 +1,10 @@
-//! The Widgets page: a live preview of the pump screen where readings are
+//! The Widgets page: a live preview of the screen where readings are
 //! dragged into place, resized from a corner, and styled from the side panel.
 
 use super::paint::{self, Canvas};
 use super::{label, linked, mark_swatch, slider, swatches, Ui};
 use crate::engine::Controller;
-use crate::layout::{self, snap_axis, stops, Backdrop, Layout, Style, Widget, SCREEN};
+use crate::layout::{self, snap_axis, stops, Backdrop, Layout, Size, Style, Widget};
 use crate::settings::Source;
 use crate::stats::{self, Metric};
 use adw::prelude::*;
@@ -78,14 +78,8 @@ pub struct Editor {
 
 fn layout_of(core: &mut Controller, canvas: Canvas) -> &mut Layout {
     match canvas {
-        Canvas::Dashboard => core
-            .settings
-            .dashboard_layout
-            .get_or_insert_with(Layout::default),
-        Canvas::Picture => core
-            .settings
-            .picture_layout
-            .get_or_insert_with(Layout::default),
+        Canvas::Dashboard => core.settings.dashboard(),
+        Canvas::Picture => core.settings.picture(),
     }
 }
 
@@ -205,7 +199,7 @@ fn duplicate(layout: &mut Layout, state: &mut State, index: usize) {
     let mut copy = layout.widgets[index].clone();
     copy.x += 24.0;
     copy.y += 24.0;
-    copy.keep_on_screen();
+    copy.keep_on_screen(layout.size);
     layout.widgets.push(copy);
     state.selected = Some(layout.widgets.len() - 1);
 }
@@ -221,21 +215,25 @@ fn metrics_of(widgets: &[Widget]) -> Vec<Metric> {
     metrics
 }
 
-/// Converts between window pixels and pump screen pixels for one frame.
+/// Converts between window pixels and screen pixels for one frame.
 #[derive(Clone, Copy)]
 struct Geometry {
     x: f64,
     y: f64,
+    w: f64,
+    h: f64,
     scale: f64,
 }
 
 impl Geometry {
-    fn of(area: &gtk::DrawingArea) -> Self {
-        let (x, y, side) = paint::square_in(area.width(), area.height());
+    fn of(area: &gtk::DrawingArea, size: Size) -> Self {
+        let (x, y, w, h) = paint::screen_in(area.width(), area.height(), size);
         Self {
             x,
             y,
-            scale: paint::scale_of(side),
+            w,
+            h,
+            scale: paint::scale_of(w, size),
         }
     }
 
@@ -285,7 +283,10 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
 
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let intro = label(
-        "Drag live readings anywhere on the screen. The pump follows along.",
+        &format!(
+            "Drag live readings anywhere on the screen. The {} follows along.",
+            ui.model.noun()
+        ),
         &["dim-label"],
     );
     intro.set_hexpand(true);
@@ -338,6 +339,9 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     body.append(&scroll);
     root.append(&body);
 
+    let noun = ui.model.noun();
+    let not_showing_picture = format!("The {noun} is not showing your picture right now.");
+    let not_showing_dashboard = format!("The {noun} is not showing the dashboard right now.");
     ui.on_refresh(move |ui| {
         let canvas = ui.widgets.canvas.get();
         for (value, button) in &canvas_buttons {
@@ -349,10 +353,10 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
                 ("Widgets on your picture are off.", Some("Turn them on"), 1)
             }
             Canvas::Picture if core.settings.source != Source::Picture => {
-                ("The pump is not showing your picture right now.", None, 0)
+                (not_showing_picture.as_str(), None, 0)
             }
             Canvas::Dashboard if core.settings.source != Source::Dashboard => (
-                "The pump is not showing the dashboard right now.",
+                not_showing_dashboard.as_str(),
                 Some("Show it"),
                 2,
             ),
@@ -386,9 +390,16 @@ fn editor_column(ui: &Rc<Ui>) -> gtk::Box {
     frame.add_css_class("card");
     frame.add_css_class("screen-frame");
     frame.append(&area);
-    // Keep the card close to square, the shape of the pump screen, with the
-    // tools along its bottom.
-    let square = gtk::AspectFrame::new(0.5, 0.0, 0.92, false);
+    // Keep the card close to the shape of the screen, with the tools along
+    // its bottom.
+    let size = ui.model.size();
+    let ratio = if size.wide() {
+        // The tools row needs a little height under a very wide preview.
+        (size.w / size.h) / 1.35
+    } else {
+        0.92
+    };
+    let square = gtk::AspectFrame::new(0.5, 0.0, ratio, false);
     square.set_child(Some(&frame));
     square.set_vexpand(true);
     column.append(&square);
@@ -437,8 +448,10 @@ fn editor_column(ui: &Rc<Ui>) -> gtk::Box {
             ui.widgets.change(&ui, |layout, state| {
                 let metrics = metrics_of(&layout.widgets);
                 *layout = match canvas {
-                    Canvas::Dashboard => layout::arrange_dashboard(&metrics, layout.background),
-                    Canvas::Picture => layout::arrange_band(&metrics, false),
+                    Canvas::Dashboard => {
+                        layout::arrange_dashboard(&metrics, layout.background, layout.size)
+                    }
+                    Canvas::Picture => layout::arrange_band(&metrics, false, layout.size),
                 };
                 state.selected = None;
             });
@@ -467,8 +480,7 @@ fn editor_column(ui: &Rc<Ui>) -> gtk::Box {
 
 fn draw(ui: &Ui, area: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
     let canvas = ui.widgets.canvas.get();
-    let geometry = Geometry::of(area);
-    let side = SCREEN as f64 * geometry.scale;
+    let geometry = Geometry::of(area, ui.model.size());
     let (layout, readings, crop, source) = {
         let mut core = ui.core.borrow_mut();
         let layout = layout_of(&mut core, canvas).clone();
@@ -486,7 +498,7 @@ fn draw(ui: &Ui, area: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
         .map(|picture| (picture, picture.crop_rect(source, &crop)));
     ui.painter.borrow_mut().screen(
         cr,
-        (geometry.x, geometry.y, side),
+        (geometry.x, geometry.y, geometry.w, geometry.h),
         canvas,
         &layout,
         readings.as_ref(),
@@ -501,12 +513,12 @@ fn draw(ui: &Ui, area: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
         let (a, b) = if *vertical {
             (
                 geometry.to_window(*at, 0.0),
-                geometry.to_window(*at, SCREEN),
+                geometry.to_window(*at, layout.size.h),
             )
         } else {
             (
                 geometry.to_window(0.0, *at),
-                geometry.to_window(SCREEN, *at),
+                geometry.to_window(layout.size.w, *at),
             )
         };
         cr.move_to(a.0, a.1);
@@ -577,7 +589,7 @@ fn add_gestures(ui: &Rc<Ui>, area: &gtk::DrawingArea) {
         drag.connect_drag_begin(move |_, x, y| {
             area.grab_focus();
             let canvas = ui.widgets.canvas.get();
-            let geometry = Geometry::of(&area);
+            let geometry = Geometry::of(&area, ui.model.size());
             let mut core = ui.core.borrow_mut();
             let layout = layout_of(&mut core, canvas);
             let mut state = ui.widgets.state.borrow_mut();
@@ -613,7 +625,7 @@ fn add_gestures(ui: &Rc<Ui>, area: &gtk::DrawingArea) {
                 .current_event_state()
                 .contains(gdk::ModifierType::ALT_MASK);
             let canvas = ui.widgets.canvas.get();
-            let geometry = Geometry::of(&area);
+            let geometry = Geometry::of(&area, ui.model.size());
             let mut core = ui.core.borrow_mut();
             let layout = layout_of(&mut core, canvas);
             let mut state = ui.widgets.state.borrow_mut();
@@ -624,6 +636,7 @@ fn add_gestures(ui: &Rc<Ui>, area: &gtk::DrawingArea) {
                 return;
             }
             let snap = state.snap && !alt;
+            let size = layout.size;
             let (px, py) = geometry.to_screen((state.origin.0 + dx, state.origin.1 + dy));
             let others: Vec<Widget> = layout
                 .widgets
@@ -638,19 +651,19 @@ fn add_gestures(ui: &Rc<Ui>, area: &gtk::DrawingArea) {
                 Drag::Move { grab } => {
                     widget.x = px - grab.0;
                     widget.y = py - grab.1;
-                    widget.keep_on_screen();
+                    widget.keep_on_screen(size);
                     if snap {
                         let (dx, gx) = snap_axis(
                             [widget.x, widget.x + widget.w / 2.0, widget.x + widget.w],
-                            &stops(&others, true),
+                            &stops(&others, true, size),
                         );
                         let (dy, gy) = snap_axis(
                             [widget.y, widget.y + widget.h / 2.0, widget.y + widget.h],
-                            &stops(&others, false),
+                            &stops(&others, false, size),
                         );
                         widget.x += dx;
                         widget.y += dy;
-                        widget.keep_on_screen();
+                        widget.keep_on_screen(size);
                         state.guides.extend(gx.map(|x| (true, x)));
                         state.guides.extend(gy.map(|y| (false, y)));
                     }
@@ -658,27 +671,27 @@ fn add_gestures(ui: &Rc<Ui>, area: &gtk::DrawingArea) {
                 Drag::Resize => {
                     let (mut right, mut bottom) = (px, py);
                     if snap {
-                        let (dx, gx) = snap_axis([right], &stops(&others, true));
-                        let (dy, gy) = snap_axis([bottom], &stops(&others, false));
+                        let (dx, gx) = snap_axis([right], &stops(&others, true, size));
+                        let (dy, gy) = snap_axis([bottom], &stops(&others, false, size));
                         right += dx;
                         bottom += dy;
                         state.guides.extend(gx.map(|x| (true, x)));
                         state.guides.extend(gy.map(|y| (false, y)));
                     }
-                    let right = right.min(SCREEN);
-                    let bottom = bottom.min(SCREEN);
+                    let right = right.min(size.w);
+                    let bottom = bottom.min(size.h);
                     widget.w = (right - widget.x).max(layout::MIN_SIZE);
                     widget.h = (bottom - widget.y).max(layout::MIN_SIZE);
                     if widget.style == Style::Ring {
                         let side = widget
                             .w
                             .max(widget.h)
-                            .min(SCREEN - widget.x)
-                            .min(SCREEN - widget.y);
+                            .min(size.w - widget.x)
+                            .min(size.h - widget.y);
                         widget.w = side;
                         widget.h = side;
                     }
-                    widget.keep_on_screen();
+                    widget.keep_on_screen(size);
                 }
             }
             drop(state);
@@ -719,7 +732,7 @@ fn add_gestures(ui: &Rc<Ui>, area: &gtk::DrawingArea) {
         let area = area.clone();
         menu.connect_pressed(move |_, _, x, y| {
             let canvas = ui.widgets.canvas.get();
-            let geometry = Geometry::of(&area);
+            let geometry = Geometry::of(&area, ui.model.size());
             let index = {
                 let mut core = ui.core.borrow_mut();
                 hit(layout_of(&mut core, canvas), geometry.to_screen((x, y)))
@@ -740,7 +753,7 @@ fn add_gestures(ui: &Rc<Ui>, area: &gtk::DrawingArea) {
         let area = area.clone();
         motion.connect_motion(move |_, x, y| {
             let canvas = ui.widgets.canvas.get();
-            let geometry = Geometry::of(&area);
+            let geometry = Geometry::of(&area, ui.model.size());
             let cursor = {
                 let mut core = ui.core.borrow_mut();
                 let layout = layout_of(&mut core, canvas);
@@ -798,10 +811,11 @@ fn add_gestures(ui: &Rc<Ui>, area: &gtk::DrawingArea) {
             };
             if let Some((dx, dy)) = nudge {
                 ui.widgets.change(&ui, |layout, _| {
+                    let size = layout.size;
                     let widget = &mut layout.widgets[index];
                     widget.x += dx;
                     widget.y += dy;
-                    widget.keep_on_screen();
+                    widget.keep_on_screen(size);
                 });
                 return glib::Propagation::Stop;
             }
@@ -913,7 +927,10 @@ fn inspector(ui: &Rc<Ui>) -> gtk::Box {
                 return;
             };
             ui.widgets
-                .change(&ui, |layout, _| layout.widgets[index].set_style(style));
+                .change(&ui, |layout, _| {
+                    let size = layout.size;
+                    layout.widgets[index].set_style(style, size)
+                });
         });
     }
 
@@ -942,11 +959,12 @@ fn inspector(ui: &Rc<Ui>) -> gtk::Box {
     }
 
     let width_row = adw::ActionRow::builder().title("Width").build();
-    let width = slider(layout::MIN_SIZE as f64, SCREEN as f64, 1.0, 0);
+    let size = ui.model.size();
+    let width = slider(layout::MIN_SIZE as f64, size.w as f64, 1.0, 0);
     width_row.add_suffix(&width);
     group.add(&width_row);
     let height_row = adw::ActionRow::builder().title("Height").build();
-    let height = slider(layout::MIN_SIZE as f64, SCREEN as f64, 1.0, 0);
+    let height = slider(layout::MIN_SIZE as f64, size.h as f64, 1.0, 0);
     height_row.add_suffix(&height);
     group.add(&height_row);
     {
@@ -962,7 +980,7 @@ fn inspector(ui: &Rc<Ui>) -> gtk::Box {
                     widget.y = cy - widget.h / 2.0;
                 }
                 widget.x = cx - widget.w / 2.0;
-                widget.keep_on_screen();
+                widget.keep_on_screen(size);
             });
         });
     }
@@ -974,7 +992,7 @@ fn inspector(ui: &Rc<Ui>) -> gtk::Box {
                 let (_, cy) = widget.center();
                 widget.h = h;
                 widget.y = cy - h / 2.0;
-                widget.keep_on_screen();
+                widget.keep_on_screen(size);
             });
         });
     }
@@ -1046,13 +1064,15 @@ fn inspector(ui: &Rc<Ui>) -> gtk::Box {
         });
     };
     button_edit(&center, |layout, _, index| {
+        let size = layout.size;
         let widget = &mut layout.widgets[index];
-        widget.x = (SCREEN - widget.w) / 2.0;
-        widget.y = (SCREEN - widget.h) / 2.0;
+        widget.x = (size.w - widget.w) / 2.0;
+        widget.y = (size.h - widget.h) / 2.0;
     });
     button_edit(&across, |layout, _, index| {
+        let size = layout.size;
         let widget = &mut layout.widgets[index];
-        widget.x = (SCREEN - widget.w) / 2.0;
+        widget.x = (size.w - widget.w) / 2.0;
     });
     button_edit(&copy, duplicate);
     button_edit(&remove, |layout, state, index| {
@@ -1222,7 +1242,7 @@ fn library(ui: &Rc<Ui>) -> gtk::Box {
                         (Canvas::Dashboard, false) => Style::Tile,
                         (Canvas::Picture, false) => Style::Text,
                     };
-                    let mut widget = Widget::new(metric, style, cx, cy);
+                    let mut widget = Widget::new(metric, style, cx, cy, layout.size);
                     widget.backdrop = canvas == Canvas::Picture;
                     layout.widgets.push(widget);
                     state.selected = Some(layout.widgets.len() - 1);

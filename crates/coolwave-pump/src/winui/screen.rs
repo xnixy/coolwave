@@ -7,7 +7,6 @@ use windows_reactor::*;
 
 /// The turns the screen can have, as the rotation choice lists them.
 pub(super) const ROTATIONS: [u16; 4] = [0, 90, 180, 270];
-const USB_ID: &str = "0B05:1DE7";
 
 impl PumpPage {
     pub(super) fn screen_tab(&self, pump: &PumpCore, context: &ViewContext<Self>) -> View {
@@ -55,7 +54,7 @@ impl PumpPage {
             ),
         ];
         match shot {
-            None => parts.push(muted("Connect the pump to change these.").into()),
+            None => parts.push(muted(&format!("Connect the {} to change these.", core.model.noun())).into()),
             Some(shot) => {
                 parts.push(switch_line(
                     shot.screen_on,
@@ -98,12 +97,13 @@ impl PumpPage {
         let core = &pump.core;
         let shot = core.snapshot.as_ref();
         let read = |value: fn(&crate::worker::Snapshot) -> String| shot.map_or("-".to_string(), value);
+        let model = core.model;
         let facts = [
-            ("Model", "ROG Strix LC IV".to_string()),
+            ("Model", model.device().to_string()),
             ("Serial", read(|shot| shot.serial.clone())),
             ("Firmware", read(|shot| shot.firmware.clone())),
             ("Free space", read(|shot| shot.free_space.clone())),
-            ("USB", USB_ID.to_string()),
+            ("USB", model.usb_id().to_string()),
         ];
         let mut cells: Vec<View> = Vec::new();
         for (row, (name, value)) in facts.iter().enumerate() {
@@ -118,26 +118,36 @@ impl PumpPage {
             );
         }
         let ready = core.snapshot.is_some() && !core.busy && !core.asus_running && !self.picking;
-        padded_card(StackPanel::new().spacing(10.0).children((
-            strong("This pump"),
+        let mut parts: Vec<View> = vec![
+            strong(model.about_title()).into(),
             Grid::new()
                 .columns([GridLength::Auto, GridLength::STAR])
                 .rows(facts.iter().map(|_| GridLength::Auto))
                 .column_spacing(18.0)
                 .row_spacing(8.0)
-                .children(cells),
-            caption("The pump and fans run from the motherboard. Coolwave only drives the screen."),
-            strong("Firmware").margin(Thickness::new(0.0, 6.0, 0.0, 0.0)),
-            muted(
-                "Install a firmware package downloaded from ASUS. It is checked first, then sent the same way the \
-                 ASUS app sends it.",
-            ),
-            Button::new()
-                .content("Update firmware…")
-                .is_enabled(ready)
-                .on_click(context.message(Message::Choose(Kind::Firmware))),
-        )))
-        .into()
+                .children(cells)
+                .into(),
+            caption(&model.about_note().replace("This app", "Coolwave")).into(),
+        ];
+        // Only the pump's firmware package format is known.
+        if core.takes_firmware() {
+            parts.push(strong("Firmware").margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into());
+            parts.push(
+                muted(
+                    "Install a firmware package downloaded from ASUS. It is checked first, then sent the same way \
+                     the ASUS app sends it.",
+                )
+                .into(),
+            );
+            parts.push(
+                Button::new()
+                    .content("Update firmware…")
+                    .is_enabled(ready)
+                    .on_click(context.message(Message::Choose(Kind::Firmware)))
+                    .into(),
+            );
+        }
+        padded_card(StackPanel::new().spacing(10.0).children(parts)).into()
     }
 
     pub(super) fn settings_tab(&self, pump: &PumpCore, context: &ViewContext<Self>) -> View {
@@ -159,7 +169,7 @@ impl PumpPage {
                 context.callback(Message::SleepWhenLocked),
             ),
         )));
-        let settings_file = crate::settings::settings_path().display().to_string();
+        let settings_file = crate::settings::settings_path(core.model).display().to_string();
         let readings = padded_card(StackPanel::new().spacing(8.0).children((
             strong("Readings"),
             labeled(

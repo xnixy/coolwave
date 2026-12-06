@@ -1,45 +1,57 @@
-//! Turn a photo or a short video into 720×720 JPEG frames for the pump.
+//! Turn a photo or a short video into JPEG frames the size of the screen:
+//! 720×720 for the pump, 1920×462 for the case screen.
 
 use anyhow::{bail, Context, Result};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Square region of the source, in the source's own pixels.
-/// `zoom` 1 keeps the largest square. Higher zoom crops tighter.
+/// A temporary file or folder name no other conversion in this process uses,
+/// since both screens can be converting at once.
+fn scratch_name(kind: &str, extension: &str) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("coolwave-screen-{kind}-{}-{number}{extension}", std::process::id()))
+}
+
+/// A region of the source with the screen's shape, in the source's own pixels.
+/// `zoom` 1 keeps the largest region that fits. Higher zoom crops tighter.
 /// `pan_x` and `pan_y` are -1 (top/left) through 1 (bottom/right), 0 centered.
+/// `out` is the screen's size, which the region is scaled to.
 #[derive(Clone, Copy, Debug)]
 pub struct Crop {
     pub zoom: f32,
     pub pan_x: f32,
     pub pan_y: f32,
+    pub out: (u32, u32),
 }
+
+/// `(width, height, x, y)` of a crop, in the source's pixels.
+pub type Region = (u32, u32, u32, u32);
 
 impl Crop {
     #[cfg(test)]
-    pub fn full() -> Self {
+    pub fn full(out: (u32, u32)) -> Self {
         Self {
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
+            out,
         }
     }
 
-    /// `(side, x, y)` of an even square that stays inside the source.
-    pub fn square(&self, width: u32, height: u32) -> (u32, u32, u32) {
+    /// An even region with the screen's shape that stays inside the source.
+    pub fn region(&self, width: u32, height: u32) -> Region {
         let zoom = self.zoom.clamp(1.0, 4.0);
-        let mut side = ((width.min(height) as f32) / zoom).floor() as u32;
-        side = (side.max(2)) & !1;
-        if side > width {
-            side = width & !1;
-        }
-        if side > height {
-            side = height & !1;
-        }
-        side = side.max(2);
-        let max_x = width.saturating_sub(side);
-        let max_y = height.saturating_sub(side);
+        let (out_w, out_h) = (self.out.0.max(1) as f32, self.out.1.max(1) as f32);
+        // The largest region of that shape that fits, then zoomed in.
+        let fit = (width as f32 / out_w).min(height as f32 / out_h) / zoom;
+        let even = |value: f32, limit: u32| ((value.floor() as u32).min(limit) & !1).max(2);
+        let (side_w, side_h) = (even(out_w * fit, width), even(out_h * fit, height));
+        let max_x = width.saturating_sub(side_w);
+        let max_y = height.saturating_sub(side_h);
         let pan_x = self.pan_x.clamp(-1.0, 1.0);
         let pan_y = self.pan_y.clamp(-1.0, 1.0);
         let mut x = ((max_x as f32) * (pan_x + 1.0) / 2.0).round() as u32;
@@ -52,12 +64,13 @@ impl Crop {
         if y > max_y {
             y = max_y;
         }
-        (side, x, y)
+        (side_w, side_h, x, y)
     }
 
     pub fn ffmpeg_filter(&self, width: u32, height: u32) -> String {
-        let (side, x, y) = self.square(width, height);
-        format!("crop={side}:{side}:{x}:{y},scale=720:720")
+        let (w, h, x, y) = self.region(width, height);
+        let (out_w, out_h) = self.out;
+        format!("crop={w}:{h}:{x}:{y},scale={out_w}:{out_h}")
     }
 }
 
@@ -85,8 +98,7 @@ pub struct Clip {
 pub fn photo_jpeg(path: &Path, crop: &Crop) -> Result<Vec<u8>> {
     let ffmpeg = require_ffmpeg()?;
     let probe = probe_media(&ffmpeg, path)?;
-    let out =
-        std::env::temp_dir().join(format!("strix-lc-screen-still-{}.jpg", std::process::id()));
+    let out = scratch_name("still", ".jpg");
     run_ffmpeg(
         &ffmpeg,
         &[
@@ -118,10 +130,7 @@ pub fn photo_jpeg(path: &Path, crop: &Crop) -> Result<Vec<u8>> {
 pub fn preview_jpeg(path: &Path) -> Result<Preview> {
     let ffmpeg = require_ffmpeg()?;
     let probe = probe_media(&ffmpeg, path)?;
-    let out = std::env::temp_dir().join(format!(
-        "strix-lc-screen-preview-{}.jpg",
-        std::process::id()
-    ));
+    let out = scratch_name("preview", ".jpg");
     let mut args = vec!["-y".to_string()];
     if is_video(path) {
         args.extend(["-ss".to_string(), "0.2".to_string()]);
@@ -168,8 +177,8 @@ pub fn video_jpegs(path: &Path, crop: &Crop) -> Result<Clip> {
     let probe = probe_media(&ffmpeg, path)?;
     let capture_fps = probe.fps.clamp(4.0, MAX_FPS);
     let frame_ms = (1000.0 / capture_fps).round().max(1.0) as u64;
-    // One folder per process, so a second copy cannot delete frames this one is reading.
-    let dir = std::env::temp_dir().join(format!("strix-lc-screen-frames-{}", std::process::id()));
+    // One folder per conversion, so another cannot delete frames this one is reading.
+    let dir = scratch_name("frames", "");
     if dir.exists() {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -410,12 +419,15 @@ fn is_runnable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    const PUMP: (u32, u32) = (720, 720);
+    const CASE: (u32, u32) = (1920, 462);
+
     #[test]
     fn center_crop_uses_the_short_side() {
-        let (side, x, y) = Crop::full().square(1280, 720);
-        assert_eq!((side, x, y), (720, 280, 0));
+        let (w, h, x, y) = Crop::full(PUMP).region(1280, 720);
+        assert_eq!((w, h, x, y), (720, 720, 280, 0));
         assert_eq!(
-            Crop::full().ffmpeg_filter(1280, 720),
+            Crop::full(PUMP).ffmpeg_filter(1280, 720),
             "crop=720:720:280:0,scale=720:720"
         );
     }
@@ -426,11 +438,23 @@ mod tests {
             zoom: 2.0,
             pan_x: -1.0,
             pan_y: 1.0,
+            out: PUMP,
         };
-        let (side, x, y) = crop.square(1280, 720);
-        assert_eq!(side, 360);
+        let (w, h, x, y) = crop.region(1280, 720);
+        assert_eq!((w, h), (360, 360));
         assert_eq!(x, 0);
         assert_eq!(y, 360);
+    }
+
+    #[test]
+    fn the_case_screen_crops_a_wide_band() {
+        // A 1920×1080 picture keeps its full width and a band of 462 rows, centered.
+        let (w, h, x, y) = Crop::full(CASE).region(1920, 1080);
+        assert_eq!((w, h, x, y), (1920, 462, 0, 308));
+        assert_eq!(Crop::full(CASE).ffmpeg_filter(1920, 1080), "crop=1920:462:0:308,scale=1920:462");
+        // A picture wider than the screen keeps its full height instead.
+        let (w, h, _, _) = Crop::full(CASE).region(4000, 462);
+        assert_eq!((w, h), (1920, 462));
     }
 
     #[test]

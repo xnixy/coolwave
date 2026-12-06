@@ -1,8 +1,8 @@
 //! The widget editor's rules, without a window: what a press lands on, how a drag moves or
 //! resizes a widget and snaps it to lines, and the small edits (nudge, duplicate, reorder).
-//! Positions are in screen pixels, 0 to 720, whatever size the editor draws the screen at.
+//! Positions are in screen pixels (`Layout::size`), whatever size the editor draws the screen at.
 
-use crate::layout::{self, snap_axis, stops, Layout, Style, Widget, SCREEN};
+use crate::layout::{self, snap_axis, stops, Layout, Size, Style, Widget};
 
 /// A drag in progress.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,24 +77,25 @@ pub fn drag(
         .filter(|(other, _)| *other != index)
         .map(|(_, widget)| widget.clone())
         .collect();
+    let size = layout.size;
     let widget = &mut layout.widgets[index];
     match drag {
         Drag::Move { grab_x, grab_y } => {
             widget.x = px - grab_x;
             widget.y = py - grab_y;
-            widget.keep_on_screen();
+            widget.keep_on_screen(size);
             if snap {
                 let (dx, gx) = snap_axis(
                     [widget.x, widget.x + widget.w / 2.0, widget.x + widget.w],
-                    &stops(&others, true),
+                    &stops(&others, true, size),
                 );
                 let (dy, gy) = snap_axis(
                     [widget.y, widget.y + widget.h / 2.0, widget.y + widget.h],
-                    &stops(&others, false),
+                    &stops(&others, false, size),
                 );
                 widget.x += dx;
                 widget.y += dy;
-                widget.keep_on_screen();
+                widget.keep_on_screen(size);
                 guides.extend(gx.map(|x| (true, x)));
                 guides.extend(gy.map(|y| (false, y)));
             }
@@ -102,27 +103,27 @@ pub fn drag(
         Drag::Resize => {
             let (mut right, mut bottom) = (px, py);
             if snap {
-                let (dx, gx) = snap_axis([right], &stops(&others, true));
-                let (dy, gy) = snap_axis([bottom], &stops(&others, false));
+                let (dx, gx) = snap_axis([right], &stops(&others, true, size));
+                let (dy, gy) = snap_axis([bottom], &stops(&others, false, size));
                 right += dx;
                 bottom += dy;
                 guides.extend(gx.map(|x| (true, x)));
                 guides.extend(gy.map(|y| (false, y)));
             }
-            let right = right.min(SCREEN);
-            let bottom = bottom.min(SCREEN);
+            let right = right.min(size.w);
+            let bottom = bottom.min(size.h);
             widget.w = (right - widget.x).max(layout::MIN_SIZE);
             widget.h = (bottom - widget.y).max(layout::MIN_SIZE);
             if widget.style == Style::Ring {
                 let side = widget
                     .w
                     .max(widget.h)
-                    .min(SCREEN - widget.x)
-                    .min(SCREEN - widget.y);
+                    .min(size.w - widget.x)
+                    .min(size.h - widget.y);
                 widget.w = side;
                 widget.h = side;
             }
-            widget.keep_on_screen();
+            widget.keep_on_screen(size);
         }
     }
     guides
@@ -130,10 +131,11 @@ pub fn drag(
 
 /// Move a widget by whole pixels, from the arrow keys.
 pub fn nudge(layout: &mut Layout, index: usize, dx: f32, dy: f32) {
+    let size = layout.size;
     if let Some(widget) = layout.widgets.get_mut(index) {
         widget.x += dx;
         widget.y += dy;
-        widget.keep_on_screen();
+        widget.keep_on_screen(size);
     }
 }
 
@@ -145,7 +147,7 @@ pub fn duplicate(layout: &mut Layout, index: usize) -> Option<usize> {
     let mut copy = layout.widgets.get(index)?.clone();
     copy.x += 24.0;
     copy.y += 24.0;
-    copy.keep_on_screen();
+    copy.keep_on_screen(layout.size);
     layout.widgets.push(copy);
     Some(layout.widgets.len() - 1)
 }
@@ -172,7 +174,7 @@ pub fn send_to_back(layout: &mut Layout, index: usize) -> Option<usize> {
 
 /// Resize from the inspector's sliders, keeping the widget's middle where it was. A gauge stays
 /// round, so its one size is both.
-pub fn set_width(widget: &mut Widget, w: f32) {
+pub fn set_width(widget: &mut Widget, w: f32, size: Size) {
     let ring = widget.style == Style::Ring;
     let (cx, cy) = widget.center();
     widget.w = w;
@@ -183,14 +185,14 @@ pub fn set_width(widget: &mut Widget, w: f32) {
     if ring {
         widget.y = cy - widget.h / 2.0;
     }
-    widget.keep_on_screen();
+    widget.keep_on_screen(size);
 }
 
-pub fn set_height(widget: &mut Widget, h: f32) {
+pub fn set_height(widget: &mut Widget, h: f32, size: Size) {
     let (_, cy) = widget.center();
     widget.h = h;
     widget.y = cy - h / 2.0;
-    widget.keep_on_screen();
+    widget.keep_on_screen(size);
 }
 
 #[cfg(test)]
@@ -201,7 +203,7 @@ mod tests {
     const HANDLE: f32 = 8.0;
 
     fn one_widget() -> Layout {
-        let mut widget = Widget::new(Metric::CpuUsage, Style::Text, 0.0, 0.0);
+        let mut widget = Widget::new(Metric::CpuUsage, Style::Text, 0.0, 0.0, Size::default());
         (widget.x, widget.y, widget.w, widget.h) = (100.0, 100.0, 200.0, 100.0);
         Layout {
             widgets: vec![widget],
@@ -256,7 +258,16 @@ mod tests {
         // The widget's center lands 4 points left of the middle line.
         drag_from_to(&mut layout, None, (200.0, 150.0), (356.0, 150.0), true);
         let widget = &layout.widgets[0];
-        assert_eq!(widget.x + widget.w / 2.0, SCREEN / 2.0);
+        assert_eq!(widget.x + widget.w / 2.0, 360.0);
+    }
+
+    #[test]
+    fn on_the_case_screen_a_widget_can_go_right_but_not_down() {
+        let mut layout = one_widget();
+        layout.size = Size::new(1920.0, 462.0);
+        nudge(&mut layout, 0, 1500.0, 900.0);
+        let widget = &layout.widgets[0];
+        assert_eq!((widget.x, widget.y), (1600.0, 362.0));
     }
 
     #[test]
@@ -271,7 +282,7 @@ mod tests {
         let mut layout = one_widget();
         let (_, started) = press(&layout, None, 200.0, 150.0, HANDLE);
         let guides = drag(&mut layout, 0, started.unwrap(), 356.0, 150.0, true);
-        assert!(guides.contains(&(true, SCREEN / 2.0)));
+        assert!(guides.contains(&(true, 360.0)));
     }
 
     #[test]

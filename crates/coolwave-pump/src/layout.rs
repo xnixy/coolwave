@@ -1,10 +1,34 @@
-//! Where each reading sits on the pump screen and how it is drawn. Positions
-//! and sizes are in screen pixels, 0 to 720 on both axes.
+//! Where each reading sits on the screen and how it is drawn. Positions and
+//! sizes are in screen pixels: 0 to 720 on both axes on the pump, 0 to 1920
+//! across and 0 to 462 down on the case screen.
 
 use crate::stats::Metric;
 use serde::{Deserialize, Serialize};
 
-pub const SCREEN: f32 = 720.0;
+/// A screen's size in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Size {
+    pub const fn new(w: f32, h: f32) -> Self {
+        Self { w, h }
+    }
+
+    /// Much wider than tall, like the case screen.
+    pub fn wide(self) -> bool {
+        self.w >= self.h * 2.0
+    }
+}
+
+impl Default for Size {
+    /// The pump screen, which every layout was made for before the case screen.
+    fn default() -> Self {
+        Self::new(720.0, 720.0)
+    }
+}
 /// Smallest box a widget can be resized to.
 pub const MIN_SIZE: f32 = 48.0;
 pub const MAX_WIDGETS: usize = 24;
@@ -91,7 +115,7 @@ fn yes() -> bool {
 
 impl Widget {
     /// A new widget centered on `(cx, cy)`, in the style that suits the reading.
-    pub fn new(metric: Metric, style: Style, cx: f32, cy: f32) -> Self {
+    pub fn new(metric: Metric, style: Style, cx: f32, cy: f32, size: Size) -> Self {
         let (w, h) = style.default_size(metric);
         let mut widget = Self {
             metric,
@@ -104,7 +128,7 @@ impl Widget {
             caption: !is_clock(metric),
             backdrop: false,
         };
-        widget.keep_on_screen();
+        widget.keep_on_screen(size);
         widget
     }
 
@@ -117,7 +141,7 @@ impl Widget {
     }
 
     /// Change the style, and give a gauge a square box.
-    pub fn set_style(&mut self, style: Style) {
+    pub fn set_style(&mut self, style: Style, size: Size) {
         self.style = style;
         if style == Style::Ring {
             let side = self.w.min(self.h).max(MIN_SIZE * 2.0);
@@ -127,20 +151,20 @@ impl Widget {
             self.x = cx - side / 2.0;
             self.y = cy - side / 2.0;
         }
-        self.keep_on_screen();
+        self.keep_on_screen(size);
     }
 
     /// Clamp the size, then slide the box back inside the screen.
-    pub fn keep_on_screen(&mut self) {
-        self.w = self.w.clamp(MIN_SIZE, SCREEN);
-        self.h = self.h.clamp(MIN_SIZE, SCREEN);
+    pub fn keep_on_screen(&mut self, size: Size) {
+        self.w = self.w.clamp(MIN_SIZE, size.w);
+        self.h = self.h.clamp(MIN_SIZE, size.h);
         if self.style == Style::Ring {
             let side = self.w.min(self.h);
             self.w = side;
             self.h = side;
         }
-        self.x = self.x.clamp(0.0, SCREEN - self.w);
-        self.y = self.y.clamp(0.0, SCREEN - self.h);
+        self.x = self.x.clamp(0.0, size.w - self.w);
+        self.y = self.y.clamp(0.0, size.h - self.h);
     }
 }
 
@@ -200,19 +224,36 @@ pub struct Layout {
     pub widgets: Vec<Widget>,
     #[serde(default)]
     pub background: Background,
+    /// The screen this layout is for. Not saved: each screen has its own settings file,
+    /// and loading it sets this.
+    #[serde(skip)]
+    pub size: Size,
 }
 
 impl Layout {
     /// A free spot near the middle for one more widget, stepped so new ones do not stack exactly.
     pub fn next_spot(&self) -> (f32, f32) {
         let step = (self.widgets.len() % 6) as f32 * 28.0 - 70.0;
-        (SCREEN / 2.0 + step, SCREEN / 2.0 + step)
+        (self.size.w / 2.0 + step, self.size.h / 2.0 + step.min(self.size.h / 6.0))
+    }
+
+    /// Move every widget back inside the screen, for a layout loaded for a screen of another size.
+    pub fn fit(&mut self, size: Size) {
+        self.size = size;
+        for widget in &mut self.widgets {
+            widget.keep_on_screen(size);
+        }
     }
 }
 
-/// The dashboard the way earlier versions drew it: the time and date on top,
-/// then tiles two to a row, an odd last tile taking the whole row.
-pub fn arrange_dashboard(items: &[Metric], background: Background) -> Layout {
+/// The dashboard. On the pump, the way earlier versions drew it: the time and
+/// date on top, then tiles two to a row, an odd last tile taking the whole row.
+/// On a wide screen, the clock on the left and the tiles in rows beside it.
+pub fn arrange_dashboard(items: &[Metric], background: Background, size: Size) -> Layout {
+    if size.wide() {
+        return arrange_wide_dashboard(items, background, size);
+    }
+    let (screen_w, screen_h) = (size.w, size.h);
     let show_time = items.contains(&Metric::Time);
     let show_date = items.contains(&Metric::Date);
     let tiles: Vec<Metric> = items
@@ -238,30 +279,30 @@ pub fn arrange_dashboard(items: &[Metric], background: Background) -> Layout {
     };
     let clock_h = if show_time { time_h } else { 0.0 } + if show_date { date_h } else { 0.0 };
     let mut y = if tiles.is_empty() && dials.is_empty() {
-        (SCREEN - clock_h) / 2.0
+        (screen_h - clock_h) / 2.0
     } else if dials.is_empty() {
         40.0
     } else {
         28.0
     };
     if show_time {
-        widgets.push(clock_widget(Metric::Time, y, time_h));
+        widgets.push(clock_widget(Metric::Time, 60.0, y, screen_w - 120.0, time_h, size));
         y += time_h;
     }
     if show_date {
-        widgets.push(clock_widget(Metric::Date, y, date_h));
+        widgets.push(clock_widget(Metric::Date, 60.0, y, screen_w - 120.0, date_h, size));
         y += date_h;
     }
     y = if clock_h > 0.0 { y + 16.0 } else { 40.0 };
     if !dials.is_empty() {
-        let (left, right, bottom, gap) = (40.0, SCREEN - 40.0, SCREEN - 40.0, 16.0);
+        let (left, right, bottom, gap) = (40.0, screen_w - 40.0, screen_h - 40.0, 16.0);
         // The tiles under the dials keep at least 100 pixels a row.
         let rows = tiles.len().div_ceil(2) as f32;
         let side = (bottom - y - rows * (100.0 + gap)).min(300.0);
         let column = (right - left - gap) / 2.0;
         for (index, metric) in dials.iter().enumerate() {
             let center = left + column / 2.0 + index as f32 * (column + gap);
-            let mut widget = Widget::new(*metric, Style::Ring, center, y + side / 2.0);
+            let mut widget = Widget::new(*metric, Style::Ring, center, y + side / 2.0, size);
             (widget.x, widget.y, widget.w, widget.h) = (center - side / 2.0, y, side, side);
             widget.color = group_color(*metric);
             widgets.push(widget);
@@ -269,7 +310,7 @@ pub fn arrange_dashboard(items: &[Metric], background: Background) -> Layout {
         y += side + gap;
     }
     if !tiles.is_empty() {
-        let (left, right, bottom, gap) = (40.0, SCREEN - 40.0, SCREEN - 40.0, 16.0);
+        let (left, right, bottom, gap) = (40.0, screen_w - 40.0, screen_h - 40.0, 16.0);
         let rows = tiles.len().div_ceil(2);
         let tile_h = ((bottom - y - gap * (rows as f32 - 1.0)) / rows as f32).min(170.0);
         let used = tile_h * rows as f32 + gap * (rows as f32 - 1.0);
@@ -282,19 +323,20 @@ pub fn arrange_dashboard(items: &[Metric], background: Background) -> Layout {
             } else {
                 (right - left - gap) / 2.0
             };
-            let mut widget = Widget::new(*metric, Style::Tile, 0.0, 0.0);
+            let mut widget = Widget::new(*metric, Style::Tile, 0.0, 0.0, size);
             widget.x = left + column as f32 * (w + gap);
             widget.y = top + row as f32 * (tile_h + gap);
             widget.w = w;
             widget.h = tile_h.max(MIN_SIZE);
             widget.color = group_color(*metric);
-            widget.keep_on_screen();
+            widget.keep_on_screen(size);
             widgets.push(widget);
         }
     }
     Layout {
         widgets,
         background,
+        size,
     }
 }
 
@@ -311,20 +353,94 @@ fn group_color(metric: Metric) -> [u8; 3] {
     }
 }
 
-fn clock_widget(metric: Metric, y: f32, h: f32) -> Widget {
-    let mut widget = Widget::new(metric, Style::Text, SCREEN / 2.0, 0.0);
-    widget.x = 60.0;
-    widget.w = SCREEN - 120.0;
-    widget.y = y;
-    widget.h = h;
+fn clock_widget(metric: Metric, x: f32, y: f32, w: f32, h: f32, size: Size) -> Widget {
+    let mut widget = Widget::new(metric, Style::Text, x + w / 2.0, y + h / 2.0, size);
+    (widget.x, widget.y, widget.w, widget.h) = (x, y, w, h);
     widget.caption = false;
-    widget.keep_on_screen();
+    widget.keep_on_screen(size);
     widget
+}
+
+/// The dashboard on a wide screen: the time and date in a column on the left,
+/// both loads as two dials when there is room, then the tiles in up to two rows.
+fn arrange_wide_dashboard(items: &[Metric], background: Background, size: Size) -> Layout {
+    let (margin, gap) = (40.0, 20.0);
+    let inner_h = size.h - margin * 2.0;
+    let right = size.w - margin;
+    let show_time = items.contains(&Metric::Time);
+    let show_date = items.contains(&Metric::Date);
+    let tiles: Vec<Metric> = items
+        .iter()
+        .copied()
+        .filter(|metric| !is_clock(*metric))
+        .take(10)
+        .collect();
+    let mut widgets = Vec::new();
+    let mut x = margin;
+    if show_time || show_date {
+        // With nothing else on the screen the clock takes all of it.
+        let column = if tiles.is_empty() { right - margin } else { 560.0 };
+        let date_h = if show_time { 80.0 } else { 120.0 };
+        let time_h = if show_date { 200.0 } else { 240.0 };
+        let total = if show_time { time_h } else { 0.0 } + if show_date { date_h } else { 0.0 };
+        let mut y = margin + (inner_h - total) / 2.0;
+        if show_time {
+            widgets.push(clock_widget(Metric::Time, x, y, column, time_h, size));
+            y += time_h;
+        }
+        if show_date {
+            widgets.push(clock_widget(Metric::Date, x, y, column, date_h, size));
+        }
+        x += column + gap * 2.0;
+    }
+    let dials: Vec<Metric> = [Metric::CpuUsage, Metric::GpuUsage]
+        .into_iter()
+        .filter(|metric| tiles.len() <= 6 && tiles.contains(metric))
+        .collect();
+    let dials = if dials.len() == 2 { dials } else { Vec::new() };
+    let tiles: Vec<Metric> = tiles.into_iter().filter(|metric| !dials.contains(metric)).collect();
+    for metric in &dials {
+        let mut widget = Widget::new(*metric, Style::Ring, 0.0, 0.0, size);
+        (widget.x, widget.y, widget.w, widget.h) = (x, margin, inner_h, inner_h);
+        widget.color = group_color(*metric);
+        widgets.push(widget);
+        x += inner_h + gap;
+    }
+    if !tiles.is_empty() {
+        let rows = if tiles.len() > 3 { 2 } else { 1 };
+        let per_row = tiles.len().div_ceil(rows);
+        let tile_h = ((inner_h - gap * (rows as f32 - 1.0)) / rows as f32).min(200.0);
+        let used = tile_h * rows as f32 + gap * (rows as f32 - 1.0);
+        let top = margin + (inner_h - used) / 2.0;
+        for (row, chunk) in tiles.chunks(per_row).enumerate() {
+            // A short last row stretches across, the way the pump's odd tile takes the whole row.
+            let w = (right - x - gap * (chunk.len() as f32 - 1.0)) / chunk.len() as f32;
+            for (column, metric) in chunk.iter().enumerate() {
+                let mut widget = Widget::new(*metric, Style::Tile, 0.0, 0.0, size);
+                widget.x = x + column as f32 * (w + gap);
+                widget.y = top + row as f32 * (tile_h + gap);
+                widget.w = w.max(MIN_SIZE);
+                widget.h = tile_h.max(MIN_SIZE);
+                widget.color = group_color(*metric);
+                widget.keep_on_screen(size);
+                widgets.push(widget);
+            }
+        }
+    }
+    Layout {
+        widgets,
+        background,
+        size,
+    }
 }
 
 /// Readings over a picture, the way earlier versions drew the band: three to
 /// a row along the top or bottom edge, with the time and date on their own line.
-pub fn arrange_band(items: &[Metric], at_top: bool) -> Layout {
+/// On a wide screen it is one row: the time and date first, then the readings.
+pub fn arrange_band(items: &[Metric], at_top: bool, size: Size) -> Layout {
+    if size.wide() {
+        return arrange_wide_band(items, at_top, size);
+    }
     let clock: Vec<Metric> = items
         .iter()
         .copied()
@@ -344,51 +460,82 @@ pub fn arrange_band(items: &[Metric], at_top: bool) -> Layout {
     let mut y = if at_top {
         margin
     } else {
-        SCREEN - margin - height
+        size.h - margin - height
     };
     let mut widgets = Vec::new();
     if !clock.is_empty() {
         let w = if clock.len() == 2 { 300.0 } else { 220.0 };
         let total = w * clock.len() as f32 + gap * (clock.len() as f32 - 1.0);
-        let mut x = (SCREEN - total) / 2.0;
+        let mut x = (size.w - total) / 2.0;
         for metric in clock {
-            let mut widget = Widget::new(metric, Style::Text, 0.0, 0.0);
+            let mut widget = Widget::new(metric, Style::Text, 0.0, 0.0, size);
             (widget.x, widget.y, widget.w, widget.h) = (x, y, w, clock_h);
             widget.backdrop = true;
-            widget.keep_on_screen();
+            widget.keep_on_screen(size);
             widgets.push(widget);
             x += w + gap;
         }
         y += clock_h + gap;
     }
-    let cell_w = (SCREEN - margin * 2.0 - gap * 2.0) / 3.0;
+    let cell_w = (size.w - margin * 2.0 - gap * 2.0) / 3.0;
     for (index, metric) in readings.iter().enumerate() {
         let (row, column) = (index / 3, index % 3);
         let in_row = (readings.len() - row * 3).min(3);
         let offset = (3 - in_row) as f32 * (cell_w + gap) / 2.0;
-        let mut widget = Widget::new(*metric, Style::Text, 0.0, 0.0);
+        let mut widget = Widget::new(*metric, Style::Text, 0.0, 0.0, size);
         widget.x = margin + offset + column as f32 * (cell_w + gap);
         widget.y = y + row as f32 * (row_h + gap);
         widget.w = cell_w;
         widget.h = row_h;
         widget.backdrop = true;
-        widget.keep_on_screen();
+        widget.keep_on_screen(size);
         widgets.push(widget);
     }
     Layout {
         widgets,
         background: Background::default(),
+        size,
+    }
+}
+
+fn arrange_wide_band(items: &[Metric], at_top: bool, size: Size) -> Layout {
+    let (margin, gap, row_h) = (22.0, 12.0, 118.0);
+    let cells: Vec<Metric> = items
+        .iter()
+        .copied()
+        .filter(|metric| is_clock(*metric))
+        .chain(items.iter().copied().filter(|metric| !is_clock(*metric)).take(6))
+        .collect();
+    let count = cells.len().max(1) as f32;
+    let cell_w = ((size.w - margin * 2.0 - gap * (count - 1.0)) / count).min(300.0);
+    let total = cell_w * count + gap * (count - 1.0);
+    let y = if at_top { margin } else { size.h - margin - row_h };
+    let mut x = (size.w - total) / 2.0;
+    let mut widgets = Vec::new();
+    for metric in cells {
+        let mut widget = Widget::new(metric, Style::Text, 0.0, 0.0, size);
+        (widget.x, widget.y, widget.w, widget.h) = (x, y, cell_w, row_h);
+        widget.backdrop = true;
+        widget.keep_on_screen(size);
+        widgets.push(widget);
+        x += cell_w + gap;
+    }
+    Layout {
+        widgets,
+        background: Background::default(),
+        size,
     }
 }
 
 /// Snap distance, in screen pixels.
 const SNAP: f32 = 9.0;
-/// Lines worth lining up with: the edges, a margin inside them, and the middle.
-const STOPS: [f32; 5] = [0.0, 24.0, SCREEN / 2.0, SCREEN - 24.0, SCREEN];
 
-/// Lines other widgets offer to line up with, on one axis.
-pub fn stops(others: &[Widget], vertical: bool) -> Vec<f32> {
-    let mut lines = STOPS.to_vec();
+/// Lines worth lining up with on one axis: the screen's edges, a margin inside
+/// them, and its middle, then other widgets' edges and middles. `vertical` lines
+/// are at an x.
+pub fn stops(others: &[Widget], vertical: bool, size: Size) -> Vec<f32> {
+    let length = if vertical { size.w } else { size.h };
+    let mut lines = vec![0.0, 24.0, length / 2.0, length - 24.0, length];
     for widget in others {
         let (start, length) = if vertical {
             (widget.x, widget.w)
@@ -421,18 +568,23 @@ pub fn snap_axis<const N: usize>(edges: [f32; N], stops: &[f32]) -> (f32, Option
 mod tests {
     use super::*;
 
+    const PUMP: Size = Size::new(720.0, 720.0);
+    const CASE: Size = Size::new(1920.0, 462.0);
+
     #[test]
     fn arranged_widgets_stay_on_screen_and_do_not_overlap() {
         let items = crate::stats::ALL;
+        for size in [PUMP, CASE] {
         for count in 0..=items.len() {
             for layout in [
-                arrange_dashboard(&items[..count], Background::default()),
-                arrange_band(&items[..count], false),
-                arrange_band(&items[..count], true),
+                arrange_dashboard(&items[..count], Background::default(), size),
+                arrange_band(&items[..count], false, size),
+                arrange_band(&items[..count], true, size),
             ] {
+                assert_eq!(layout.size, size);
                 for (index, a) in layout.widgets.iter().enumerate() {
                     assert!(a.x >= 0.0 && a.y >= 0.0, "{a:?}");
-                    assert!(a.x + a.w <= SCREEN && a.y + a.h <= SCREEN, "{a:?}");
+                    assert!(a.x + a.w <= size.w + 0.01 && a.y + a.h <= size.h + 0.01, "{size:?} {a:?}");
                     for b in &layout.widgets[index + 1..] {
                         let apart = a.x + a.w <= b.x + 0.5
                             || b.x + b.w <= a.x + 0.5
@@ -443,12 +595,23 @@ mod tests {
                 }
             }
         }
+        }
+    }
+
+    #[test]
+    fn the_wide_dashboard_puts_the_clock_left_and_keeps_tiles_readable() {
+        let layout = arrange_dashboard(&crate::stats::ALL, Background::default(), CASE);
+        let time = layout.widgets.iter().find(|widget| widget.metric == Metric::Time).unwrap();
+        assert!(time.x < 100.0 && time.w >= 400.0);
+        for widget in layout.widgets.iter().filter(|widget| widget.style == Style::Tile) {
+            assert!(widget.w >= 150.0 && widget.h >= 150.0, "{widget:?}");
+        }
     }
 
     #[test]
     fn both_loads_become_dials_over_the_tiles() {
         let items = [Metric::Time, Metric::Date, Metric::CpuUsage, Metric::CpuClock, Metric::GpuUsage, Metric::GpuTemp, Metric::MemoryUsage, Metric::NetDown];
-        let layout = arrange_dashboard(&items, Background::default());
+        let layout = arrange_dashboard(&items, Background::default(), PUMP);
         let dials: Vec<&Widget> = layout.widgets.iter().filter(|widget| widget.style == Style::Ring).collect();
         assert_eq!(dials.len(), 2);
         assert!(dials.iter().all(|dial| dial.w == dial.h && dial.w >= 200.0));
@@ -461,23 +624,25 @@ mod tests {
 
     #[test]
     fn a_gauge_keeps_a_square_box() {
-        let mut widget = Widget::new(Metric::CpuUsage, Style::Tile, 360.0, 360.0);
-        widget.set_style(Style::Ring);
+        let mut widget = Widget::new(Metric::CpuUsage, Style::Tile, 360.0, 360.0, PUMP);
+        widget.set_style(Style::Ring, PUMP);
         assert_eq!(widget.w, widget.h);
         widget.w = 500.0;
         widget.h = 200.0;
-        widget.keep_on_screen();
+        widget.keep_on_screen(PUMP);
         assert_eq!(widget.w, widget.h);
     }
 
     #[test]
     fn widgets_dragged_off_the_edge_come_back() {
-        let mut widget = Widget::new(Metric::NetDown, Style::Text, 360.0, 360.0);
-        widget.x = -80.0;
-        widget.y = 900.0;
-        widget.keep_on_screen();
-        assert_eq!(widget.x, 0.0);
-        assert_eq!(widget.y, SCREEN - widget.h);
+        for size in [PUMP, CASE] {
+            let mut widget = Widget::new(Metric::NetDown, Style::Text, 360.0, 360.0, size);
+            widget.x = -80.0;
+            widget.y = 900.0;
+            widget.keep_on_screen(size);
+            assert_eq!(widget.x, 0.0);
+            assert_eq!(widget.y, size.h - widget.h);
+        }
     }
 
     #[test]
@@ -498,9 +663,15 @@ mod tests {
     }
 
     #[test]
+    fn the_wide_screen_offers_its_own_middle() {
+        assert!(stops(&[], true, CASE).contains(&960.0));
+        assert!(stops(&[], false, CASE).contains(&231.0));
+    }
+
+    #[test]
     fn other_widgets_offer_their_edges_and_middle() {
-        let widget = Widget::new(Metric::CpuUsage, Style::Text, 360.0, 360.0);
-        let lines = stops(std::slice::from_ref(&widget), true);
+        let widget = Widget::new(Metric::CpuUsage, Style::Text, 360.0, 360.0, PUMP);
+        let lines = stops(std::slice::from_ref(&widget), true, PUMP);
         assert!(lines.contains(&widget.x));
         assert!(lines.contains(&(widget.x + widget.w / 2.0)));
         assert!(lines.contains(&(widget.x + widget.w)));

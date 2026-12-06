@@ -1,5 +1,6 @@
-//! The GTK window, used on Linux: a libadwaita sidebar with the pump's status
-//! and four pages. What the buttons do lives in `engine::Controller`.
+//! The GTK window, used on Linux: one page per screen (the pump's and the case's),
+//! each a libadwaita sidebar with the screen's status and four pages. What the
+//! buttons do lives in `engine::Controller`.
 
 mod paint;
 mod prefs;
@@ -8,6 +9,7 @@ mod show;
 mod widgets;
 
 use crate::engine::Controller;
+use crate::model::Model;
 use crate::settings::Source;
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -67,6 +69,8 @@ type Refresher = Box<dyn Fn(&Rc<Ui>)>;
 /// Everything the pages share. Handlers change the controller through `act`,
 /// which then brings every page up to date with `refresh`.
 pub struct Ui {
+    /// The screen this page drives. The same as `core.model`, without a borrow.
+    pub model: Model,
     pub core: RefCell<Controller>,
     /// Set while the pages are brought up to date, so the signals that fires do nothing.
     updating: Cell<bool>,
@@ -247,28 +251,36 @@ fn css() -> String {
     css
 }
 
-/// The pump screen page embedded in Coolwave, plus its shared state.
+/// A screen page embedded in Coolwave, plus its shared state.
 pub struct PumpPage {
     pub widget: gtk::Widget,
     pub ui: Rc<Ui>,
 }
 
-/// Build the pump screen page for `window`. The controller keeps running (and
+thread_local! {
+    static CSS_LOADED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Build the page for one screen in `window`. The controller keeps running (and
 /// keeps sending frames) while the window is hidden, as long as the app runs.
-pub fn page(window: &adw::ApplicationWindow) -> PumpPage {
-    let provider = gtk::CssProvider::new();
-    provider.connect_parsing_error(|_, section, error| eprintln!("pump css: {section}: {error}"));
-    provider.load_from_string(&css());
-    if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+pub fn page(window: &adw::ApplicationWindow, model: Model) -> PumpPage {
+    // Both screens' pages share one style sheet.
+    if !CSS_LOADED.replace(true) {
+        let provider = gtk::CssProvider::new();
+        provider.connect_parsing_error(|_, section, error| eprintln!("screen css: {section}: {error}"));
+        provider.load_from_string(&css());
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+        }
     }
 
-    let core = Controller::new(Arc::new(|| {}));
+    let core = Controller::new(model, Arc::new(|| {}));
     let picture_tab = core.settings.source;
     let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vexpand(true).hexpand(true).build();
     let nav = gtk::ListBox::new();
     nav.add_css_class("navigation-sidebar");
     let ui = Rc::new(Ui {
+        model,
         core: RefCell::new(core),
         updating: Cell::new(false),
         refreshers: RefCell::default(),
@@ -368,17 +380,20 @@ fn sidebar(ui: &Rc<Ui>, nav: &gtk::ListBox) -> gtk::Box {
     note.set_margin_end(12);
     body.append(&note);
     let version = label(
-        "Merged from strix-lc-screen 0.4.0",
+        match ui.model {
+            Model::Pump => "Merged from strix-lc-screen 0.4.0",
+            Model::Case => "ROG VisionCore, USB 0B05:1DAA",
+        },
         &["dim-label", "caption"],
     );
     version.set_margin_start(12);
     version.set_margin_bottom(12);
     body.append(&version);
     ui.on_refresh(move |ui| {
-        note.set_label(if ui.core.borrow().closes_to_tray() {
-            "Keeps playing while Coolwave runs in the background."
+        note.set_label(&if ui.core.borrow().closes_to_tray() {
+            "Keeps playing while Coolwave runs in the background.".to_string()
         } else {
-            "Quitting Coolwave hands the screen back to the pump."
+            format!("Quitting Coolwave hands the screen back to the {}.", ui.model.noun())
         });
     });
 
@@ -442,7 +457,7 @@ fn status_card(ui: &Rc<Ui>) -> gtk::Box {
                 .chosen_name()
                 .unwrap_or_else(|| "nothing chosen yet".into()),
             Source::Dashboard => "the stats dashboard".into(),
-            Source::Animation => "the pump's own animation".into(),
+            Source::Animation => format!("the {}'s own animation", core.model.noun()),
         };
         showing.set_label(&format!("Showing {what}"));
         showing.set_tooltip_text(Some(&what));

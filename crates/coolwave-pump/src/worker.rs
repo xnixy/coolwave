@@ -1,7 +1,8 @@
-//! The screen worker: one thread that owns the USB session with the pump and
-//! sends it pictures, clips and the dashboard, one frame at a time.
+//! The screen worker: one thread that owns the USB session with one screen (the
+//! pump's or the case's) and sends it pictures, clips and the dashboard, one frame at a time.
 
 use crate::engine::demo;
+use crate::model::Model;
 use crate::panel::{self as stats_panel, Composer};
 use crate::session::{Panel, Setting};
 use anyhow::{Context, Result};
@@ -43,7 +44,7 @@ pub struct Snapshot {
     pub display_in_sleep: bool,
 }
 
-/// The running worker's queue, for code that has no handle to the window (the control socket).
+/// The pump worker's queue, for code that has no handle to the window (the control socket).
 static LIVE: Mutex<Option<Sender<Request>>> = Mutex::new(None);
 
 /// Hands a request to the worker that is running now. False when none is.
@@ -61,14 +62,16 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn start(stats: Arc<stats_panel::Shared>) -> Self {
+    pub(crate) fn start(model: Model, stats: Arc<stats_panel::Shared>) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let speed = Arc::new(AtomicU32::new(1000));
         let flag = Arc::clone(&cancel);
         let pace = Arc::clone(&speed);
-        thread::spawn(move || worker_loop(rx, flag, pace, stats));
-        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+        thread::spawn(move || worker_loop(model, rx, flag, pace, stats));
+        if model == Model::Pump {
+            *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+        }
         Self { tx, cancel, speed }
     }
 
@@ -131,8 +134,8 @@ fn hold_of(jpeg: Vec<u8>) -> Playing {
 
 /// The dashboard is held like a still. Its frame is replaced as it is sent,
 /// and stays black until the first dashboard is drawn.
-fn dashboard_hold() -> Playing {
-    let black = image::RgbImage::new(stats_panel::SIZE, stats_panel::SIZE);
+fn dashboard_hold(size: crate::layout::Size) -> Playing {
+    let black = image::RgbImage::new(size.w as u32, size.h as u32);
     Playing {
         frames: vec![stats_panel::encode(&black).unwrap_or_default()],
         frame_ms: HOLD_MS,
@@ -170,11 +173,11 @@ fn hold_last(play: Playing) -> Option<Playing> {
     Some(hold_of(jpeg))
 }
 
-fn open_panel() -> Option<Panel> {
+fn open_panel(model: Model) -> Option<Panel> {
     if demo() {
         return None;
     }
-    Panel::open()
+    Panel::open(model)
         .and_then(|mut panel| {
             panel.connect()?;
             Ok(panel)
@@ -191,12 +194,13 @@ enum AfterCommand {
 }
 
 fn worker_loop(
+    model: Model,
     rx: Receiver<Request>,
     cancel: Arc<AtomicBool>,
     speed: Arc<AtomicU32>,
     stats: Arc<stats_panel::Shared>,
 ) {
-    let mut panel = open_panel();
+    let mut panel = open_panel(model);
     let mut playing: Option<Playing> = None;
     let mut composer = Composer::default();
     // Set by `Request::Cover`. It is sent in place of every frame, so the picture or clip
@@ -242,10 +246,10 @@ fn worker_loop(
                     cancel.store(false, Ordering::Relaxed);
                     playing = None;
                     if panel.is_none() {
-                        panel = open_panel();
+                        panel = open_panel(model);
                     }
                     let result = (|| {
-                        let panel = panel.as_mut().context("pump screen is not connected")?;
+                        let panel = panel.as_mut().with_context(|| not_connected(model))?;
                         let composed = composer.frame(&stats, &jpeg, false);
                         let first = composed.as_deref().map_or(jpeg.as_slice(), Vec::as_slice);
                         panel.show_jpeg(first, &|| cancel.load(Ordering::Relaxed))
@@ -257,7 +261,7 @@ fn worker_loop(
                 }
                 Request::Dashboard => {
                     cancel.store(false, Ordering::Relaxed);
-                    playing = Some(dashboard_hold());
+                    playing = Some(dashboard_hold(stats.size()));
                 }
                 Request::Cover(picture) => {
                     cover = picture;
@@ -279,7 +283,7 @@ fn worker_loop(
                 }
                 Request::Locked(locked) => {
                     if panel.is_none() {
-                        panel = open_panel();
+                        panel = open_panel(model);
                     }
                     let effect = match panel.as_mut() {
                         Some(panel) => lock_change(panel, locked),
@@ -296,10 +300,10 @@ fn worker_loop(
                     playing = None;
                     cancel.store(false, Ordering::Relaxed);
                     if panel.is_none() {
-                        panel = open_panel();
+                        panel = open_panel(model);
                     }
                     let result = (|| {
-                        let panel = panel.as_mut().context("pump screen is not connected")?;
+                        let panel = panel.as_mut().with_context(|| not_connected(model))?;
                         let state = panel.state()?;
                         if state["bootFinish"].as_u64() != Some(1) {
                             anyhow::bail!("the pump is still starting up. Try again in a minute");
@@ -323,10 +327,10 @@ fn worker_loop(
                     playing = None;
                     cancel.store(false, Ordering::Relaxed);
                     if panel.is_none() {
-                        panel = open_panel();
+                        panel = open_panel(model);
                     }
                     let result = (|| {
-                        let panel = panel.as_mut().context("pump screen is not connected")?;
+                        let panel = panel.as_mut().with_context(|| not_connected(model))?;
                         read_snapshot(panel)
                     })();
                     let _ = reply.send(result);
@@ -341,9 +345,9 @@ fn worker_loop(
                         _ => AfterCommand::Keep,
                     };
                     if panel.is_none() {
-                        panel = open_panel();
+                        panel = open_panel(model);
                     }
-                    dispatch(&mut panel, other);
+                    dispatch(&mut panel, model, other);
                     after_command(&mut playing, effect);
                 }
             }
@@ -378,7 +382,7 @@ fn worker_loop(
             continue;
         };
         if panel.is_none() {
-            panel = open_panel();
+            panel = open_panel(model);
         }
         if panel.is_none() {
             if let Some(play) = playing.as_mut() {
@@ -524,14 +528,14 @@ fn next_frame_delay(gap: Duration, spent: Duration) -> Duration {
     }
 }
 
-fn dispatch(panel: &mut Option<Panel>, request: Request) {
+fn dispatch(panel: &mut Option<Panel>, model: Model, request: Request) {
     match request {
         Request::Refresh(reply) => {
-            let _ = reply.send(snapshot(panel));
+            let _ = reply.send(snapshot(panel, model));
         }
         Request::Brightness(value, reply) => {
             let result = (|| {
-                let panel = panel.as_mut().context("pump screen is not connected")?;
+                let panel = panel.as_mut().with_context(|| not_connected(model))?;
                 panel.brightness(value)?;
                 read_snapshot(panel)
             })();
@@ -539,7 +543,7 @@ fn dispatch(panel: &mut Option<Panel>, request: Request) {
         }
         Request::Rotate(degrees, reply) => {
             let result = (|| {
-                let panel = panel.as_mut().context("pump screen is not connected")?;
+                let panel = panel.as_mut().with_context(|| not_connected(model))?;
                 panel.rotate(degrees)?;
                 read_snapshot(panel)
             })();
@@ -547,7 +551,7 @@ fn dispatch(panel: &mut Option<Panel>, request: Request) {
         }
         Request::Power(event, reply) => {
             let result = (|| {
-                let panel = panel.as_mut().context("pump screen is not connected")?;
+                let panel = panel.as_mut().with_context(|| not_connected(model))?;
                 panel.power(event)?;
                 read_snapshot(panel)
             })();
@@ -555,7 +559,7 @@ fn dispatch(panel: &mut Option<Panel>, request: Request) {
         }
         Request::Apply(setting, reply) => {
             let result = (|| {
-                let panel = panel.as_mut().context("pump screen is not connected")?;
+                let panel = panel.as_mut().with_context(|| not_connected(model))?;
                 panel.apply(&setting)?;
                 read_snapshot(panel)
             })();
@@ -563,17 +567,17 @@ fn dispatch(panel: &mut Option<Panel>, request: Request) {
         }
         Request::ShowStill(_, reply) => {
             let _ = reply.send(Err(anyhow::anyhow!(
-                "the picture was not handed to the pump"
+                format!("the picture was not handed to the {}", model.noun())
             )));
         }
         Request::Animation(reply) => {
             let _ = reply.send(Err(anyhow::anyhow!(
-                "the request was not handed to the pump"
+                format!("the request was not handed to the {}", model.noun())
             )));
         }
         Request::Firmware(_, reply) => {
             let _ = reply.send(Err(anyhow::anyhow!(
-                "the firmware was not handed to the pump"
+                format!("the firmware was not handed to the {}", model.noun())
             )));
         }
         Request::Play(_, _)
@@ -584,17 +588,21 @@ fn dispatch(panel: &mut Option<Panel>, request: Request) {
     }
 }
 
-fn snapshot(panel: &mut Option<Panel>) -> Result<Snapshot> {
+fn snapshot(panel: &mut Option<Panel>, model: Model) -> Result<Snapshot> {
     if demo() {
-        anyhow::bail!("demo mode does not open the pump");
+        anyhow::bail!("demo mode does not open the {}", model.noun());
     }
     if panel.is_none() {
-        *panel = Some(Panel::open().and_then(|mut panel| {
+        *panel = Some(Panel::open(model).and_then(|mut panel| {
             panel.connect()?;
             Ok(panel)
         })?);
     }
-    read_snapshot(panel.as_mut().context("pump screen is not connected")?)
+    read_snapshot(panel.as_mut().with_context(|| not_connected(model))?)
+}
+
+fn not_connected(model: Model) -> String {
+    format!("the {} is not connected", model.noun())
 }
 
 fn read_snapshot(panel: &mut Panel) -> Result<Snapshot> {

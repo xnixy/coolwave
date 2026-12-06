@@ -1,6 +1,7 @@
-//! Pieces only the pump screen page needs: a labeled line, a switch row inside a card, the
+//! Pieces only the screen pages need: a labeled line, a switch row inside a card, the
 //! screen's bezel and its live picture, and turning pictures into something an `Image` shows.
 
+use crate::layout::Size;
 use coolwave_ui::*;
 use image::{RgbImage, RgbaImage};
 use std::rc::Rc;
@@ -112,8 +113,8 @@ pub struct FrameKey {
 #[derive(Clone, PartialEq)]
 pub enum BaseKey {
     Backdrop(crate::layout::Background),
-    /// The preview's number and the crop square.
-    Picture(u64, (u32, u32, u32)),
+    /// The preview's number and the crop frame.
+    Picture(u64, crate::media::Region),
     Empty,
 }
 
@@ -154,17 +155,18 @@ pub fn encode(picture: &RgbImage) -> EncodedImage {
     EncodedImage::new(bytes)
 }
 
-/// The part of a preview inside the crop square, at the pump's size.
-pub fn crop_to_screen(pixels: &RgbImage, square: (u32, u32, u32)) -> RgbImage {
-    let (side, x, y) = square;
-    let side = side.max(1).min(pixels.width().saturating_sub(x)).min(pixels.height().saturating_sub(y)).max(1);
-    let part = image::imageops::crop_imm(pixels, x, y, side, side).to_image();
-    image::imageops::resize(&part, crate::panel::SIZE, crate::panel::SIZE, image::imageops::FilterType::Triangle)
+/// The part of a preview inside the crop frame, at the screen's size.
+pub fn crop_to_screen(pixels: &RgbImage, region: crate::media::Region, size: Size) -> RgbImage {
+    let (w, h, x, y) = region;
+    let w = w.max(1).min(pixels.width().saturating_sub(x)).max(1);
+    let h = h.max(1).min(pixels.height().saturating_sub(y)).max(1);
+    let part = image::imageops::crop_imm(pixels, x, y, w, h).to_image();
+    image::imageops::resize(&part, size.w as u32, size.h as u32, image::imageops::FilterType::Triangle)
 }
 
 /// A plain screen of one color.
-pub fn plain_screen(rgb: [u8; 3]) -> RgbImage {
-    RgbImage::from_pixel(crate::panel::SIZE, crate::panel::SIZE, image::Rgb(rgb))
+pub fn plain_screen(rgb: [u8; 3], size: Size) -> RgbImage {
+    RgbImage::from_pixel(size.w as u32, size.h as u32, image::Rgb(rgb))
 }
 
 /// A cached picture and what it was made from.
@@ -177,9 +179,10 @@ pub struct Cached<K, T> {
 pub fn backdrop_of(
     cache: &mut Option<Cached<crate::layout::Background, RgbaImage>>,
     background: crate::layout::Background,
+    size: Size,
 ) -> Rc<RgbaImage> {
     if cache.as_ref().is_none_or(|cached| cached.key != background) {
-        *cache = Some(Cached { key: background, value: Rc::new(crate::panel::backdrop(background)) });
+        *cache = Some(Cached { key: background, value: Rc::new(crate::panel::backdrop(background, size)) });
     }
     cache.as_ref().expect("made above").value.clone()
 }

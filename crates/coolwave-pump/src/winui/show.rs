@@ -1,8 +1,9 @@
-//! The Show tab: what the pump shows, and the controls of each kind of picture.
+//! The Show tab: what the screen shows, and the controls of each kind of picture.
 
 use super::parts::{self, labeled, switch_line};
 use super::{Canvas, Kind, Message, PumpCore, PumpPage};
 use crate::engine::Controller;
+use crate::model::Model;
 use crate::settings::Source;
 use coolwave_ui::*;
 use windows_reactor::*;
@@ -10,16 +11,31 @@ use windows_reactor::*;
 /// The widest the picture in the crop view grows.
 const CROP_VIEW_MAX: f64 = 280.0;
 const CROP_SHADE: Color = Color::argb(140, 0, 0, 0);
-const DASHBOARD_PREVIEW: f64 = 240.0;
+/// The dashboard preview's size: square for the pump, a wide strip for the case screen.
+fn dashboard_preview(model: Model) -> (f64, f64) {
+    let size = model.size();
+    if size.wide() {
+        let width = 560.0;
+        (width, width * size.h as f64 / size.w as f64)
+    } else {
+        (240.0, 240.0)
+    }
+}
 const ZOOM: Range = Range::new(1.0, 4.0, 0.01);
 const SPEED: Range = Range::new(0.25, 2.0, 0.05);
 
-/// The three things the pump can show, with what each is.
-const SOURCES: [(Source, &str, &str); 3] = [
-    (Source::Picture, "Your photo or video", "Any picture, GIF, or short clip, cropped to the screen."),
-    (Source::Dashboard, "Stats dashboard", "Live readings you arrange on the Widgets tab."),
-    (Source::Animation, "Pump animation", "The clip stored in the pump. Keeps playing after Coolwave quits."),
-];
+/// The three things the screen can show, with what each is.
+fn sources(model: Model) -> [(Source, &'static str, String); 3] {
+    [
+        (Source::Picture, "Your photo or video", "Any picture, GIF, or short clip, cropped to the screen.".into()),
+        (Source::Dashboard, "Stats dashboard", "Live readings you arrange on the Widgets tab.".into()),
+        (
+            Source::Animation,
+            model.own_animation(),
+            format!("The clip stored in the {}. Keeps playing after Coolwave quits.", model.noun()),
+        ),
+    ]
+}
 
 /// The size the crop view draws a picture of this size at.
 fn display_size(width: u32, height: u32) -> (f64, f64) {
@@ -37,11 +53,11 @@ pub(super) fn pan(core: &mut Controller, (width, height): (u32, u32), dx: f64, d
         return;
     }
     let (display_w, display_h) = display_size(width, height);
-    let (side, _, _) = core.crop().square(width, height);
+    let (w, h, _, _) = core.crop().region(width, height);
     let sx = display_w / width as f64;
     let sy = display_h / height as f64;
-    let max_x = (width as f64 - side as f64).max(1.0);
-    let max_y = (height as f64 - side as f64).max(1.0);
+    let max_x = (width as f64 - w as f64).max(1.0);
+    let max_y = (height as f64 - h as f64).max(1.0);
     core.pan_x = (core.pan_x as f64 + dx / (max_x * sx) * 2.0).clamp(-1.0, 1.0) as f32;
     core.pan_y = (core.pan_y as f64 + dy / (max_y * sy) * 2.0).clamp(-1.0, 1.0) as f32;
 }
@@ -49,7 +65,7 @@ pub(super) fn pan(core: &mut Controller, (width, height): (u32, u32), dx: f64, d
 impl PumpPage {
     pub(super) fn show_tab(&self, pump: &PumpCore, context: &ViewContext<Self>) -> View {
         let core = &pump.core;
-        let cards: Vec<View> = SOURCES
+        let cards: Vec<View> = sources(core.model)
             .iter()
             .enumerate()
             .map(|(index, (source, title, detail))| {
@@ -78,7 +94,8 @@ impl PumpPage {
         let selected = self.source_tab == source;
         let mut words: Vec<View> = vec![strong(title).into(), caption(detail).into()];
         if live {
-            words.push(Border::new().margin(Thickness::new(0.0, 4.0, 0.0, 0.0)).content(pill("On the pump", Tone::Good)).into());
+            let on = format!("On the {}", self.model.noun());
+            words.push(Border::new().margin(Thickness::new(0.0, 4.0, 0.0, 0.0)).content(pill(&on, Tone::Good)).into());
         }
         let mut button = Button::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -111,7 +128,7 @@ impl PumpPage {
         let video = core.is_video();
         let mut actions: Vec<View> = vec![Button::new()
             .style(ButtonStyle::Accent)
-            .content("Show on pump")
+            .content(format!("Show on {}", core.model.noun()))
             .is_enabled(core.chosen.is_some() && !core.busy)
             .on_click(context.message(Message::ShowPicture))
             .into()];
@@ -127,7 +144,7 @@ impl PumpPage {
                     .children((
                         StackPanel::new()
                             .spacing(6.0)
-                            .children((self.crop_view(pump, context), caption("Drag the square to crop."))),
+                            .children((self.crop_view(pump, context), caption("Drag the frame to crop."))),
                         self.picture_controls(core, context).grid_column(1),
                     )),
                 line(10.0, actions),
@@ -153,10 +170,10 @@ impl PumpPage {
         };
         let (width, height) = pump.source_size();
         let (display_w, display_h) = display_size(width, height);
-        let (side, x, y) = core.crop().square(width.max(1), height.max(1));
+        let (w, h, x, y) = core.crop().region(width.max(1), height.max(1));
         let sx = display_w / width.max(1) as f64;
         let sy = display_h / height.max(1) as f64;
-        let (left, top, size_w, size_h) = (x as f64 * sx, y as f64 * sy, side as f64 * sx, side as f64 * sy);
+        let (left, top, size_w, size_h) = (x as f64 * sx, y as f64 * sy, w as f64 * sx, h as f64 * sy);
         let shade = |l: f64, t: f64, w: f64, h: f64| -> View {
             Rectangle::new()
                 .canvas_left(l)
@@ -269,63 +286,70 @@ impl PumpPage {
     }
 
     fn dashboard_section(&self, core: &Controller, context: &ViewContext<Self>) -> View {
+        let noun = core.model.noun();
         let action: View = if core.settings.source == Source::Dashboard {
-            pill("On the pump now", Tone::Good)
+            pill(&format!("On the {noun} now"), Tone::Good)
         } else {
             Button::new()
                 .style(ButtonStyle::Accent)
-                .content("Show dashboard on pump")
+                .content(format!("Show dashboard on {noun}"))
                 .is_enabled(!core.busy)
                 .on_click(context.message(Message::ShowDashboard))
                 .into()
         };
-        padded_card(
-            Grid::new()
-                .columns([GridLength::Pixel(DASHBOARD_PREVIEW + 14.0), GridLength::STAR])
-                .column_spacing(18.0)
-                .children((
-                    parts::bezel(
-                        Border::new()
-                            .width(DASHBOARD_PREVIEW)
-                            .height(DASHBOARD_PREVIEW)
-                            .content(self.screen_frames(Canvas::Dashboard, context)),
-                    )
-                    .horizontal_alignment(HorizontalAlignment::Left)
-                    .vertical_alignment(VerticalAlignment::Top),
-                    StackPanel::new().grid_column(1).spacing(10.0).children((
-                        strong("Stats dashboard"),
-                        muted(
-                            "Live readings on a dark background. Coolwave redraws it once a second, so it stops \
-                             updating when Coolwave quits.",
-                        ),
-                        action,
-                        Button::new()
-                            .content("Edit widgets")
-                            .on_click(context.message(Message::EditWidgets(Canvas::Dashboard))),
-                    )),
-                )),
+        let (preview_w, preview_h) = dashboard_preview(core.model);
+        let preview = parts::bezel(
+            Border::new()
+                .width(preview_w)
+                .height(preview_h)
+                .content(self.screen_frames(Canvas::Dashboard, context)),
         )
-        .into()
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Top);
+        let words = StackPanel::new().spacing(10.0).children((
+            strong("Stats dashboard"),
+            muted(
+                "Live readings on a dark background. Coolwave redraws it once a second, so it stops \
+                 updating when Coolwave quits.",
+            ),
+            action,
+            Button::new()
+                .content("Edit widgets")
+                .on_click(context.message(Message::EditWidgets(Canvas::Dashboard))),
+        ));
+        // A wide screen's preview sits above the words; a square one beside them.
+        let content: View = if core.model.size().wide() {
+            StackPanel::new().spacing(14.0).children((preview, words)).into()
+        } else {
+            Grid::new()
+                .columns([GridLength::Pixel(preview_w + 14.0), GridLength::STAR])
+                .column_spacing(18.0)
+                .children((preview, words.grid_column(1)))
+                .into()
+        };
+        padded_card(content).into()
     }
 }
 
 fn animation_section(core: &Controller, context: &ViewContext<PumpPage>) -> View {
+    let noun = core.model.noun();
+    let own = core.model.own_animation();
     let action: View = if core.settings.source == Source::Animation {
-        pill("On the pump now", Tone::Good)
+        pill(&format!("On the {noun} now"), Tone::Good)
     } else {
         Button::new()
             .style(ButtonStyle::Accent)
-            .content("Show pump animation")
+            .content(format!("Show {}", own.to_lowercase()))
             .is_enabled(!core.busy)
             .on_click(context.message(Message::ShowAnimation))
             .into()
     };
     padded_card(StackPanel::new().spacing(10.0).children((
-        strong("Pump animation"),
-        muted(
-            "The animation stored in the pump. Nothing is sent from this computer, so it keeps playing after \
-             Coolwave quits.",
-        ),
+        strong(own),
+        muted(&format!(
+            "The animation stored in the {noun}. Nothing is sent from this computer, so it keeps playing after \
+             Coolwave quits."
+        )),
         action,
     )))
     .into()

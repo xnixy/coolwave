@@ -2,7 +2,8 @@
 //! other programs through the control socket. The user's own picture, clip or
 //! dashboard keeps playing underneath and is back when the cover is cleared.
 
-use crate::panel::{encode, SIZE};
+use crate::model::Model;
+use crate::panel::encode;
 use crate::worker::{send_live, Request};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use anyhow::{bail, Context, Result};
@@ -12,6 +13,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+/// Covers are for the pump screen, the one `coolwave ctl pump` talks to.
+const SIZE: u32 = Model::Pump.width();
 const BACKGROUND: Rgb<u8> = Rgb([8, 6, 12]);
 const INK: [u8; 3] = [236, 236, 240];
 /// Text stays this far from the screen edge, which is round on the pump.

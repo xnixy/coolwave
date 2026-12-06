@@ -24,17 +24,19 @@ pub enum Page {
     Lighting,
     Cooling,
     PumpScreen,
+    CaseScreen,
     Settings,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Lighting, Page::Cooling, Page::PumpScreen, Page::Settings];
+    const ALL: [Page; 5] = [Page::Lighting, Page::Cooling, Page::PumpScreen, Page::CaseScreen, Page::Settings];
 
     fn label(self) -> &'static str {
         match self {
             Page::Lighting => "Lighting",
             Page::Cooling => "Cooling",
             Page::PumpScreen => "Pump screen",
+            Page::CaseScreen => "Case screen",
             Page::Settings => "Settings",
         }
     }
@@ -44,6 +46,7 @@ impl Page {
             Page::Lighting => "lighting",
             Page::Cooling => "cooling",
             Page::PumpScreen => "pump",
+            Page::CaseScreen => "case",
             Page::Settings => "settings",
         }
     }
@@ -53,6 +56,7 @@ impl Page {
             Page::Lighting => "\u{E790}",
             Page::Cooling => "\u{E9CA}",
             Page::PumpScreen => "\u{E7F4}",
+            Page::CaseScreen => "\u{E977}",
             Page::Settings => "\u{E713}",
         }
     }
@@ -228,6 +232,10 @@ impl Component for MainWindow {
             Page::Lighting => self.lighting_page(context),
             Page::Cooling => self.cooling_page(context),
             Page::PumpScreen => View::component::<PumpPage>(PumpInput { pump: input.pump.clone(), revision: input.revision }),
+            Page::CaseScreen => match &input.case {
+                Some(case) => View::component::<PumpPage>(PumpInput { pump: case.clone(), revision: input.revision }),
+                None => self.lighting_page(context),
+            },
             Page::Settings => self.settings_page(context),
         };
         let toast: View = match &self.toast {
@@ -246,7 +254,7 @@ impl Component for MainWindow {
         };
         let title_bar = TitleBar::new().title("Coolwave").icon(Icon::image_data(self.app_icon.clone())).grid_row(0);
         let body = Grid::new().columns([GridLength::Auto, GridLength::STAR]).grid_row(1).children((
-            self.sidebar(context),
+            self.sidebar(input.case.is_some(), context),
             Grid::new().grid_column(1).children((Grid::new().keyed_children([keyed(self.page.key(), page)]), toast)),
         ));
         Grid::new().rows([GridLength::Auto, GridLength::STAR]).children((title_bar, body)).into()
@@ -285,9 +293,12 @@ impl MainWindow {
         self.core().settings.run_in_background
     }
 
-    fn sidebar(&self, context: &ViewContext<Self>) -> View {
+    fn sidebar(&self, has_case: bool, context: &ViewContext<Self>) -> View {
         let mut top: Vec<View> = vec![self.status_card(context)];
-        for page in [Page::Lighting, Page::Cooling, Page::PumpScreen] {
+        for page in [Page::Lighting, Page::Cooling, Page::PumpScreen, Page::CaseScreen] {
+            if page == Page::CaseScreen && !has_case {
+                continue;
+            }
             top.push(self.nav(context, page));
         }
         let note = if self.closes_to_tray() { "Closing keeps Coolwave in the tray." } else { "Closing stops the effects." };

@@ -10,20 +10,24 @@ use std::rc::Rc;
 pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     let page = adw::PreferencesPage::new();
     page.add(&display_group(ui));
-    page.add(&pump_group(ui));
-    page.add(&firmware_group(ui));
+    page.add(&about_group(ui));
+    if ui.core.borrow().takes_firmware() {
+        page.add(&firmware_group(ui));
+    }
     page.upcast()
 }
 
 fn display_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
+    let noun = ui.model.noun();
     let group = adw::PreferencesGroup::builder()
         .title("Display")
-        .description("The pump remembers these.")
+        .description(format!("The {noun} remembers these."))
         .build();
     let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh.add_css_class("flat");
-    refresh.set_tooltip_text(Some("Read the pump again"));
-    refresh.update_property(&[gtk::accessible::Property::Label("Read the pump again")]);
+    let again = format!("Read the {noun} again");
+    refresh.set_tooltip_text(Some(&again));
+    refresh.update_property(&[gtk::accessible::Property::Label(&again)]);
     {
         let ui = Rc::clone(ui);
         refresh.connect_clicked(move |_| ui.act(|core| core.refresh()));
@@ -140,10 +144,11 @@ fn display_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
     group
 }
 
-fn pump_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
+fn about_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
+    let model = ui.model;
     let group = adw::PreferencesGroup::builder()
-        .title("This pump")
-        .description("The pump and fans run from the motherboard. This app only drives the screen.")
+        .title(model.about_title())
+        .description(model.about_note())
         .build();
     let row = |title: &str, value: &str| {
         let row = adw::ActionRow::builder()
@@ -155,11 +160,11 @@ fn pump_group(ui: &Rc<Ui>) -> adw::PreferencesGroup {
         group.add(&row);
         row
     };
-    row("Model", "ROG Strix LC IV");
+    row("Model", model.device());
     let serial = row("Serial", "—");
     let firmware = row("Firmware", "—");
     let free = row("Free space", "—");
-    row("USB", "0B05:1DE7");
+    row("USB", model.usb_id());
     ui.on_refresh(move |ui| {
         let core = ui.core.borrow();
         let shot = core.snapshot.as_ref();

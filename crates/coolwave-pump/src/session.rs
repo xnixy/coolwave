@@ -1,4 +1,4 @@
-//! One HID session with the pump screen.
+//! One HID session with a screen: the pump's or the case's, which speak the same protocol.
 
 use crate::frame::{self, FrameError};
 use crate::msg::{self, Response};
@@ -6,12 +6,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::hid::HidDevice;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VENDOR: u16 = 0x0b05;
-const PRODUCT: u16 = 0x1de7;
-const USAGE_PAGE: u16 = 0xff00;
-const USAGE: u16 = 0x0001;
+use crate::model::{Model, VENDOR};
+
+/// The screen's vendor interface. The same on the pump and the case screen.
+pub const USAGE_PAGE: u16 = 0xff00;
 
 pub struct Panel {
+    model: Model,
     device: HidDevice,
     seq: u32,
     /// Reused 1025-byte picture report. Filling this beats allocating one per slice.
@@ -43,10 +44,11 @@ const REPLY_WAIT: Duration = Duration::from_secs(2);
 const CHUNK: usize = 1000;
 
 impl Panel {
-    pub fn open() -> Result<Self> {
-        let path = find_screen()?;
-        let device = HidDevice::open(&path).context(open_screen_hint())?;
+    pub fn open(model: Model) -> Result<Self> {
+        let path = find_screen(model)?;
+        let device = HidDevice::open(&path).with_context(|| open_screen_hint(model))?;
         Ok(Self {
+            model,
             device,
             seq: 0,
             report: vec![0u8; 1025],
@@ -254,7 +256,7 @@ impl Panel {
             }
             if started.elapsed() > FRAME_STALL {
                 self.needs_reset = true;
-                bail!("the pump stopped taking the picture");
+                bail!("the {} stopped taking the picture", self.model.noun());
             }
             let end = (offset + CHUNK).min(jpeg.len());
             let chunk = &jpeg[offset..end];
@@ -263,12 +265,12 @@ impl Panel {
                 Ok(wrote) => wrote,
                 Err(error) => {
                     self.io_failed = true;
-                    return Err(error).context("could not write the picture to the pump");
+                    return Err(error).with_context(|| format!("could not write the picture to the {}", self.model.noun()));
                 }
             };
             self.last_write = Instant::now();
             if wrote == 0 {
-                bail!("the pump did not accept the picture");
+                bail!("the {} did not accept the picture", self.model.noun());
             }
             offset = end;
             index = index.saturating_add(1);
@@ -393,21 +395,25 @@ impl Setting {
     }
 }
 
-fn open_screen_hint() -> &'static str {
+fn open_screen_hint(model: Model) -> String {
     #[cfg(target_os = "linux")]
     {
-        "could not open the pump screen. Install linux/60-strix-lc-screen.rules, reload udev, replug the cooler, and try again"
+        format!(
+            "could not open the {}. Run Coolwave's installer again so its udev rules cover {}, then replug it",
+            model.noun(),
+            model.usb_id()
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        "could not open the pump screen. Quit \"ROG STRIX LC & SLC IV Series\" and try again"
+        format!("could not open the {}. Quit {} and try again", model.noun(), model.asus_app())
     }
 }
 
-fn find_screen() -> Result<std::path::PathBuf> {
-    let _ = USAGE; // the descriptor check below matches usage page 0xFF00, usage 0x0001
-    crate::hid::find(VENDOR, PRODUCT, USAGE_PAGE)
-        .ok_or_else(|| anyhow!("no ROG Strix LC IV screen found (USB 0B05:1DE7 interface 0)"))
+/// The descriptor check in `hid::find` matches usage page 0xFF00, usage 0x0001.
+fn find_screen(model: Model) -> Result<std::path::PathBuf> {
+    crate::hid::find(VENDOR, model.product(), USAGE_PAGE)
+        .ok_or_else(|| anyhow!("no {} screen found (USB {} interface 0)", model.device(), model.usb_id()))
 }
 
 /// One 1025-byte report: report id 0x00, tag 0x5C, big-endian value length,

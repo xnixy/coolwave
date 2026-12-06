@@ -26,7 +26,8 @@ struct AppState {
     /// The one main window. It is hidden, never destroyed, so the pump screen
     /// page (which keeps feeding the LCD) lives as long as the app.
     window: RefCell<Option<adw::ApplicationWindow>>,
-    pump: RefCell<Option<coolwave_pump::PumpPage>>,
+    /// One page per screen: the pump's, and the case screen's if there is one.
+    screens: RefCell<Vec<coolwave_pump::PumpPage>>,
     /// Effect to restore when lighting is switched back on from the tray.
     effect_before_off: RefCell<Effect>,
     /// The control socket, open while the app runs.
@@ -105,7 +106,7 @@ fn startup(app: &adw::Application) {
         _hold: RefCell::new(hold),
         tray: RefCell::new(None),
         window: RefCell::new(None),
-        pump: RefCell::new(None),
+        screens: RefCell::new(Vec::new()),
         control: RefCell::new(None),
     });
     STATE.with(|s| s.set(st.clone()).ok());
@@ -225,9 +226,18 @@ fn build_window(app: &adw::Application) {
     let stack = adw::ViewStack::new();
     stack.add_titled_with_icon(&lighting::build(st.engine.clone(), &layout), Some("lighting"), "Lighting", "display-brightness-symbolic");
     stack.add_titled_with_icon(&cooling::build(&toasts, &st.engine, &layout), Some("cooling"), "Cooling", "weather-few-clouds-symbolic");
-    let pump = coolwave_pump::page(&window);
-    stack.add_titled_with_icon(&pump.widget, Some("pump"), "Pump screen", "video-display-symbolic");
-    *st.pump.borrow_mut() = Some(pump);
+    for model in coolwave_pump::model::Model::ALL {
+        if !model.wanted() {
+            continue;
+        }
+        let page = coolwave_pump::page(&window, model);
+        let (name, icon) = match model {
+            coolwave_pump::model::Model::Pump => ("pump", "video-display-symbolic"),
+            coolwave_pump::model::Model::Case => ("case", "computer-symbolic"),
+        };
+        stack.add_titled_with_icon(&page.widget, Some(name), model.title(), icon);
+        st.screens.borrow_mut().push(page);
+    }
     toasts.set_child(Some(&stack));
 
     let header = adw::HeaderBar::new();

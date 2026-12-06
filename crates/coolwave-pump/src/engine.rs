@@ -1,10 +1,12 @@
-//! What the app does, without a window: the screen worker that talks to the
-//! pump, the jobs that wait on it, and the state both front ends show. The
-//! WinUI window on Windows and the GTK window on Linux draw from `Controller`.
+//! What the app does, without a window: the screen worker that talks to one
+//! screen (the pump's or the case's), the jobs that wait on it, and the state both
+//! front ends show. The WinUI window on Windows and the GTK window on Linux draw
+//! from `Controller`, one per screen.
 
 use crate::firmware;
 use crate::lock;
 use crate::media::{self, photo_jpeg, video_jpegs, Crop};
+use crate::model::Model;
 // `Panel` is the USB session with the screen; `stats_panel` draws the widgets.
 use crate::panel as stats_panel;
 use crate::session::Setting;
@@ -22,6 +24,8 @@ use std::time::{Duration, Instant};
 /// The pump state, the chosen picture, and the settings. Every action the
 /// window offers is a method here, so both windows behave the same.
 pub struct Controller {
+    /// The screen this controller drives.
+    pub model: Model,
     pub worker: Worker,
     pub snapshot: Option<Snapshot>,
     /// The brightness slider. It follows the pump unless the screen is off.
@@ -56,12 +60,12 @@ pub struct Controller {
 impl Controller {
     /// Loads the settings, starts the worker, and reads the pump. `wake` is
     /// called from other threads when the tray wants the window's attention.
-    pub fn new(wake: Wake) -> Self {
-        let saved = Settings::load();
-        let stats = Arc::new(stats_panel::Shared::default());
+    pub fn new(model: Model, wake: Wake) -> Self {
+        let saved = Settings::load(model);
+        let stats = Arc::new(stats_panel::Shared::new(model));
         stats.configure(panel_config(&saved, true));
-        stats_panel::spawn(Arc::clone(&stats));
-        let worker = Worker::start(Arc::clone(&stats));
+        stats_panel::register(Arc::clone(&stats));
+        let worker = Worker::start(model, Arc::clone(&stats));
         worker.set_speed(saved.speed);
         let pending = Some(spawn_snapshot(&worker));
         let mut chosen = None;
@@ -81,13 +85,14 @@ impl Controller {
             let _ = settings::set_run_at_logon(true, saved.start_in_tray);
         }
         let follow_lock = Arc::new(AtomicBool::new(saved.sleep_when_locked));
-        spawn_lock_watcher(worker.tx.clone(), Arc::clone(&follow_lock));
+        spawn_lock_watcher(model, worker.tx.clone(), Arc::clone(&follow_lock));
         let (tray_tx, tray_rx) = mpsc::sync_channel(64);
         Self {
+            model,
             worker,
             snapshot: None,
             brightness: 100,
-            status: "Reading the pump…".into(),
+            status: format!("Reading the {}…", model.noun()),
             busy: true,
             chosen,
             source_width: 0,
@@ -107,7 +112,7 @@ impl Controller {
             tray_rx,
             resume_when_ready,
             follow_lock,
-            firmware_offer: demo_firmware(),
+            firmware_offer: if model == Model::Pump { demo_firmware() } else { None },
             stats,
             window_open: true,
         }
@@ -119,7 +124,18 @@ impl Controller {
             zoom: self.zoom,
             pan_x: self.pan_x,
             pan_y: self.pan_y,
+            out: (self.model.width(), self.model.height()),
         }
+    }
+
+    /// "Quit the ROG STRIX LC app first." with this screen's ASUS app.
+    fn quit_asus_first(&self) -> String {
+        format!("Quit {} first.", self.model.asus_app())
+    }
+
+    /// Firmware updates are only known for the pump.
+    pub fn takes_firmware(&self) -> bool {
+        self.model == Model::Pump
     }
 
     /// The preview of the chosen file is still being made.
@@ -186,7 +202,7 @@ impl Controller {
         }
         self.resume_when_ready = false;
         if self.asus_running {
-            self.status = "Quit the ROG STRIX LC app first. The last file was not sent.".into();
+            self.status = format!("{} The last file was not sent.", self.quit_asus_first());
             return;
         }
         if self.settings.source == Source::Dashboard {
@@ -200,7 +216,7 @@ impl Controller {
         if self.asus_checked.elapsed() < Duration::from_secs(3) {
             return;
         }
-        self.asus_running = asus_app_running();
+        self.asus_running = asus_app_running(self.model);
         self.asus_checked = Instant::now();
     }
 
@@ -224,7 +240,7 @@ impl Controller {
                 self.busy = false;
                 if self.resume_when_ready {
                     self.maybe_resume();
-                } else if self.status.starts_with("Reading the pump") {
+                } else if self.status.starts_with("Reading the ") {
                     self.status = if self.tray.available {
                         "Ready.".into()
                     } else {
@@ -248,7 +264,7 @@ impl Controller {
                 self.status = format!("{error:#}");
             }
             JobResult::Done(Ok(())) => {
-                self.status = "On the pump. It stays while this app is open.".into();
+                self.status = format!("On the {}. It stays while this app is open.", self.model.noun());
                 self.pending = Some(spawn_snapshot(&self.worker));
                 self.busy = true;
             }
@@ -293,7 +309,7 @@ impl Controller {
             Ok(preview) => {
                 self.source_width = preview.width;
                 self.source_height = preview.height;
-                self.status = "Drag the square to crop, then show it on the pump.".into();
+                self.status = format!("Drag the frame to crop, then show it on the {}.", self.model.noun());
                 Some(preview)
             }
             Err(error) => {
@@ -306,6 +322,10 @@ impl Controller {
     /// Check a firmware package the user picked. A good one waits in
     /// `firmware_offer` for the user to confirm.
     pub fn offer_firmware(&mut self, path: &Path) {
+        if !self.takes_firmware() {
+            self.status = format!("Firmware updates are not supported for the {} yet.", self.model.noun());
+            return;
+        }
         match firmware::read(path) {
             Ok(package) => {
                 let installed = self.snapshot.as_ref().map(|shot| shot.firmware.clone());
@@ -330,8 +350,11 @@ impl Controller {
         let Some(package) = self.firmware_offer.take() else {
             return;
         };
+        if !self.takes_firmware() {
+            return;
+        }
         if self.asus_running {
-            self.status = "Quit the ROG STRIX LC app first.".into();
+            self.status = self.quit_asus_first();
             return;
         }
         self.busy = true;
@@ -358,7 +381,7 @@ impl Controller {
 
     pub fn refresh(&mut self) {
         self.busy = true;
-        self.status = "Reading the pump…".into();
+        self.status = format!("Reading the {}…", self.model.noun());
         self.pending = Some(spawn_snapshot(&self.worker));
     }
 
@@ -371,7 +394,7 @@ impl Controller {
         request: impl FnOnce(Sender<Result<Snapshot>>) -> Request + Send + 'static,
     ) {
         if self.asus_running {
-            self.status = "Quit the ROG STRIX LC app first.".into();
+            self.status = self.quit_asus_first();
             return;
         }
         self.busy = true;
@@ -419,21 +442,24 @@ impl Controller {
 
     pub fn show_animation(&mut self) {
         if self.asus_running {
-            self.status = "Quit the ROG STRIX LC app first.".into();
+            self.status = self.quit_asus_first();
             return;
         }
         self.settings.source = Source::Animation;
         self.persist();
         self.run_on_worker(
             "Stopping the picture…".into(),
-            "The pump animation comes back about a second after the picture stops.".into(),
+            format!(
+                "The {} animation comes back about a second after the picture stops.",
+                self.model.noun()
+            ),
             Request::Animation,
         );
     }
 
     pub fn show_dashboard(&mut self) {
         if self.asus_running {
-            self.status = "Quit the ROG STRIX LC app first.".into();
+            self.status = self.quit_asus_first();
             return;
         }
         if self.worker.tx.send(Request::Dashboard).is_err() {
@@ -465,7 +491,7 @@ impl Controller {
 
     pub fn send_chosen(&mut self) {
         if self.asus_running {
-            self.status = "Quit the ROG STRIX LC app first.".into();
+            self.status = self.quit_asus_first();
             return;
         }
         let Some(path) = self.chosen.clone() else {
@@ -478,11 +504,7 @@ impl Controller {
         self.worker.stop_playback();
         self.busy = true;
         let (tx, rx) = mpsc::channel();
-        let crop = Crop {
-            zoom: self.zoom,
-            pan_x: self.pan_x,
-            pan_y: self.pan_y,
-        };
+        let crop = self.crop();
         self.worker.set_speed(self.speed);
         if media::is_video(&path) {
             self.status = "Preparing the video…".into();
@@ -672,12 +694,12 @@ fn panel_config(settings: &Settings, window_open: bool) -> stats_panel::Config {
     }
 }
 
-fn spawn_lock_watcher(worker_tx: Sender<Request>, follow_lock: Arc<AtomicBool>) {
+fn spawn_lock_watcher(model: Model, worker_tx: Sender<Request>, follow_lock: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut last: Option<bool> = None;
         loop {
             thread::sleep(lock::POLL);
-            if !follow_lock.load(Ordering::Relaxed) || asus_app_running() {
+            if !follow_lock.load(Ordering::Relaxed) || asus_app_running(model) {
                 last = None;
                 continue;
             }
@@ -697,13 +719,14 @@ fn spawn_lock_watcher(worker_tx: Sender<Request>, follow_lock: Arc<AtomicBool>) 
     });
 }
 
-fn asus_app_running() -> bool {
+fn asus_app_running(model: Model) -> bool {
     #[cfg(windows)]
     {
-        return process_exists("ROG STRIX LC & SLC IV Series.exe");
+        return process_exists(model.asus_exe());
     }
     #[cfg(not(windows))]
     {
+        let _ = model;
         false
     }
 }
