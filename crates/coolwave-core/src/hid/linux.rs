@@ -38,6 +38,13 @@ pub fn find_usage_page(vid: u16, pid: u16, page: u16) -> Option<PathBuf> {
         .map(|(p, _)| p)
 }
 
+/// Like `find_usage_page`, for a device with several collections on one usage page: the
+/// interface whose first collection is `usage` (a one-byte usage) on `page`.
+pub fn find_usage(vid: u16, pid: u16, page: u16, usage: u8) -> Option<PathBuf> {
+    let prefix = [0x06, page as u8, (page >> 8) as u8, 0x09, usage];
+    find_with_descriptors(vid, pid).into_iter().find(|(_, d)| d.starts_with(&prefix)).map(|(p, _)| p)
+}
+
 pub struct HidDevice {
     file: File,
     pub path: PathBuf,

@@ -26,6 +26,8 @@ pub const PID: u16 = 0x1CB0;
 const REPORT_ID: u8 = 0xCC;
 const REPORT_LEN: usize = 64;
 const USAGE_PAGE: u16 = 0xFF00;
+/// Its lighting collection; collection 3 is on the same page and has no output reports.
+const USAGE: u8 = 1;
 const GET: u8 = 0x12;
 const SET: u8 = 0x51;
 const LIGHTING_STATUS: u8 = 0x30;
@@ -94,7 +96,7 @@ pub struct Gjallar {
 
 impl Gjallar {
     pub fn open() -> io::Result<Self> {
-        let path = hid::find_usage_page(VID, PID, USAGE_PAGE)
+        let path = hid::find_usage(VID, PID, USAGE_PAGE, USAGE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ROG Gjallar soundbar not found"))?;
         let mut bar = Self { dev: HidDevice::open(path)? };
         // Its answer shows this really is the soundbar's lighting interface.

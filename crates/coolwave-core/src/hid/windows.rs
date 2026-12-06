@@ -58,9 +58,10 @@ fn present_interfaces() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Report sizes and usage page of one interface. All lengths include the report ID byte.
+/// Report sizes, usage page and usage of one interface. All lengths include the report ID byte.
 struct Caps {
     usage_page: u16,
+    usage: u16,
     input_len: usize,
     output_len: usize,
 }
@@ -80,6 +81,7 @@ fn caps_of(handle: HANDLE) -> io::Result<Caps> {
         }
         Ok(Caps {
             usage_page: caps.UsagePage,
+            usage: caps.Usage,
             input_len: caps.InputReportByteLength as usize,
             output_len: caps.OutputReportByteLength as usize,
         })
@@ -113,6 +115,18 @@ pub fn find(vid: u16, pid: u16) -> Vec<PathBuf> {
 }
 
 /// First interface of the device whose top-level usage page is `page`.
+/// Like `find_usage_page`, for a device with several collections on one usage page (Windows
+/// gives each its own path): the one that is `usage` on `page`.
+pub fn find_usage(vid: u16, pid: u16, page: u16, usage: u8) -> Option<PathBuf> {
+    find(vid, pid).into_iter().find(|path| {
+        let Ok(handle) = open_handle(path, 0) else { return false };
+        let caps = caps_of(handle);
+        // SAFETY: `handle` was opened just above and is not used again.
+        unsafe { CloseHandle(handle) };
+        caps.is_ok_and(|c| c.usage_page == page && c.usage == u16::from(usage))
+    })
+}
+
 pub fn find_usage_page(vid: u16, pid: u16, page: u16) -> Option<PathBuf> {
     find(vid, pid).into_iter().find(|path| {
         // Access 0 only asks about the device, so this works even while another program has it open.
