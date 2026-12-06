@@ -1476,16 +1476,17 @@ mod tests {
         let primary = config.params.primary;
         let engine = Engine::start(Vec::new(), config);
         let frame = engine.effect_view().frame().expect("lights are on");
-        // Static lights the screen in the primary color: brightest low in the middle, never another hue.
+        // Static fills the screen with the primary color, as the fans show it, at full strength
+        // where it is brightest, and dims it but never changes its hue.
         for size in [PUMP, CASE] {
             let image = crate::scene::render(&frame, size);
             assert_eq!(image.dimensions(), (size.w as u32, size.h as u32));
-            let lit = image.get_pixel(size.w as u32 / 2, size.h as u32 - 10).0;
+            let lit = image.pixels().max_by_key(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])).expect("pixels").0;
             for (channel, wanted) in lit.iter().zip([primary.r, primary.g, primary.b]) {
                 assert!(channel.abs_diff(wanted) <= 24, "{lit:?} is not {primary:?}");
             }
-            let corner = image.get_pixel(0, 0).0;
-            assert!(corner[2] < lit[2] / 2, "the top corners are darker");
+            let dimmest = image.pixels().map(|p| p[2]).min().expect("pixels");
+            assert!(dimmest > primary.b / 4, "the whole screen is lit, not just a glow");
         }
 
         // Every effect makes a dashboard on both screens. Prints how long a frame takes and

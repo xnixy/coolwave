@@ -54,7 +54,6 @@ struct V(f32, f32, f32);
 
 impl V {
     const ZERO: V = V(0.0, 0.0, 0.0);
-    const WHITE: V = V(1.0, 1.0, 1.0);
 
     fn of(color: Rgb) -> V {
         V(f32::from(color.r) / 255.0, f32::from(color.g) / 255.0, f32::from(color.b) / 255.0)
@@ -245,11 +244,13 @@ impl Scene {
         P { x: (u * 2.0 - 1.0) * self.ax, y: (v * 2.0 - 1.0) * self.ay, u, v }
     }
 
-    /// Light above 1 turns toward white instead of clipping to a flat color, then brightness.
+    /// Light above 1 is scaled back as a whole, so it stays the effect's color at full strength
+    /// instead of washing out toward white, as an LED does. Then brightness.
     fn finish(&self, c: V) -> V {
-        let over = (c.max() - 1.0).max(0.0) * 0.5;
-        let c = c + V::WHITE * over;
-        V(c.0.clamp(0.0, 1.0), c.1.clamp(0.0, 1.0), c.2.clamp(0.0, 1.0)) * self.brightness
+        let c = V(c.0.max(0.0), c.1.max(0.0), c.2.max(0.0));
+        let peak = c.max();
+        let c = if peak > 1.0 { c * (1.0 / peak) } else { c };
+        c * self.brightness
     }
 
     fn shade(&self, p: P) -> V {
@@ -285,13 +286,13 @@ impl Scene {
         let (cx, cy) = (0.3 * self.ax * (t * 0.11).sin(), self.ay * (0.15 + 0.15 * (t * 0.07 + 1.0).sin()));
         let d = ((p.x - cx) / self.ax).hypot((p.y - self.ay - cy + 0.3) / self.ay);
         let haze = fbm(p.x * 0.8 + t * 0.05, p.y * 0.8 - t * 0.03);
-        let body = (0.1 + 0.95 * (-d * d * 1.6).exp()) * (0.8 + 0.4 * haze);
+        let body = (0.45 + 0.55 * (-d * d * 1.6).exp()) * (0.75 + 0.35 * haze);
         let travel = 2.0 * self.ax + 2.0;
         let sweep = (t * 0.125).rem_euclid(1.0) * travel - travel / 2.0;
-        let band = 0.22 * soft(p.x + p.y * 0.45 - sweep, 0.16);
+        let band = 0.35 * soft(p.x + p.y * 0.45 - sweep, 0.16);
         let (mote, seed) = dots(p.x + 0.05 * (t * 0.4 + p.y * 3.0).sin(), p.y + t * 0.06, 0.13, 0.011, 60, 0.35);
         let shimmer = 0.5 + 0.5 * (t * (0.8 + seed) + seed * 30.0).sin();
-        self.primary * (body + band) + mix(self.primary, V::WHITE, 0.35) * (mote * shimmer * 0.7)
+        self.primary * (body + band + mote * shimmer * 0.6)
     }
 
     /// Primary to secondary across the screen, as along the strip, with soft clouds in it.
@@ -312,7 +313,7 @@ impl Scene {
         let rise = self.t * 0.07 * self.s.sqrt();
         let (mote, seed) = dots(p.x, p.y + rise, 0.2, 0.012, 7, 0.45);
         let motes = mote * (0.25 + 0.75 * k) * (0.4 + 0.6 * seed);
-        self.primary * (0.04 + orb + halo + motes) + V::WHITE * (soft(r, 0.1 + 0.08 * k) * k * 0.5)
+        self.primary * (0.04 + orb + halo + motes + soft(r, 0.1 + 0.08 * k) * k * 0.5)
     }
 
     /// A burst of rays with each flash, and a ring thrown outward as it fades. Between flashes
@@ -329,7 +330,7 @@ impl Scene {
         let ring = glow((r - ring_at).abs(), 0.03) * (1.0 - f).powi(4) * 0.6;
         let mut c = self.primary * (light * (0.12 + 0.6 * soft(r, 0.9)) + rays * light * 0.9 + ring);
         if on {
-            c = c + V::WHITE * (soft(r, 0.3) * 0.8);
+            c = c + self.primary * (soft(r, 0.3) * 0.8);
         }
         c + self.primary * 0.02
     }
@@ -381,7 +382,7 @@ impl Scene {
                 let depth = ((p.y - surface) / 0.7).clamp(0.0, 1.0);
                 let color = tone(p.u + j * 0.07);
                 let body = color * ((0.18 + 0.12 * j) * (1.0 - 0.6 * depth));
-                let crest = mix(color, V::WHITE, 0.35) * (glow(p.y - surface, 0.012) * 0.9);
+                let crest = color * (glow(p.y - surface, 0.012) * 1.2);
                 return body + crest;
             }
         }
@@ -409,7 +410,7 @@ impl Scene {
         let path = soft(on_orbit, 0.006) * 0.06;
         self.secondary * (0.05 + path + stars(p, self.t) * 0.3)
             + self.primary * (light + glow(at, 0.035) * 1.1)
-            + V::WHITE * soft(at, 0.014)
+            + self.primary * soft(at, 0.014)
     }
 
     /// Stars that flare and fade at the strip's rhythm, over a drifting haze.
@@ -437,7 +438,7 @@ impl Scene {
                     * k
                     * 0.6;
                 let color = mix(self.secondary * 0.6, self.primary, k);
-                c = c + color * (core + flare) + V::WHITE * (soft(d, 0.004) * k * 0.7);
+                c = c + color * (core + flare + soft(d, 0.004) * k * 0.7);
             }
         }
         c
@@ -453,7 +454,7 @@ impl Scene {
         } else if heat < 0.85 {
             mix(V(1.0, 0.12, 0.0), V(1.0, 0.62, 0.12), (heat - 0.5) / 0.35)
         } else {
-            mix(V(1.0, 0.62, 0.12), V(1.0, 0.92, 0.6), (heat - 0.85) / 0.15)
+            V(1.0, 0.62, 0.12) * (1.0 + 0.3 * (heat - 0.85) / 0.15)
         };
         let up = rise * 0.45;
         let sway = 0.05 * (p.y * 3.0 + rise).sin();
@@ -471,14 +472,13 @@ impl Scene {
         let surface = level + 0.035 * (p.x * 3.0 + w * 1.5).sin() + 0.02 * (p.x * 7.0 - w * 2.3).sin();
         if p.y < surface {
             let above = surface - p.y;
-            return color * (0.03 + 0.12 * soft(above, 0.25)) + mix(color, V::WHITE, 0.5) * glow(above, 0.008);
+            return color * (0.03 + 0.12 * soft(above, 0.25) + glow(above, 0.008));
         }
         let below = p.y - surface;
         let swirl = fbm(p.x * 1.6, p.y * 1.6 - w * 0.25);
         let (ring, seed) = dots(p.x, p.y + w * 0.3, 0.2, 0.018, 31, 0.3);
         let bubble = (ring * (1.0 - ring) * 4.0) * (0.3 + 0.7 * seed) * smooth(0.0, 0.08, below);
-        color * (0.22 + 0.35 * swirl + 0.45 * soft(below, 0.12)) + mix(color, V::WHITE, 0.6) * (bubble * 0.5)
-            + mix(color, V::WHITE, 0.5) * glow(below, 0.008)
+        color * (0.22 + 0.35 * swirl + 0.45 * soft(below, 0.12) + bubble * 0.5 + glow(below, 0.008))
     }
 
     /// A core that beats with the LEDs, throwing shockwaves through rings of dashes.
@@ -501,7 +501,7 @@ impl Scene {
         let core = soft(r, 0.17 + 0.05 * kc) * (0.45 + 0.9 * kc) + glow(r, 0.08) * 0.25;
         self.secondary * (0.04 * (1.0 - r / reach).max(0.0) + wave * 0.9 + grid)
             + self.primary * (core + rings * 0.8)
-            + V::WHITE * (soft(r, 0.06) * kc * 0.8)
+            + self.primary * (soft(r, 0.06) * kc * 0.8)
     }
 
     /// Three spiral arms turning, one arm's place per beat of the fans' three zones.
@@ -536,14 +536,14 @@ impl Scene {
             floor = (line(across, 0.03) + line(ahead, 0.04)) * fog * (0.12 + 0.9 * soft(d, 0.6));
         }
         let horizon_glow = soft(p.y - horizon, 0.03) * 0.3;
-        self.secondary * (floor * 0.6 + horizon_glow + 0.02) + self.primary * beam + V::WHITE * (glow(d, 0.004) * 0.6)
+        self.secondary * (floor * 0.6 + horizon_glow + 0.02) + self.primary * (beam + glow(d, 0.004) * 0.6)
     }
 
     /// Curtains of light hanging over a starry sky, in the LEDs' green, teal and violet.
     fn aurora(&self, p: P) -> V {
         let w = self.t * self.s * 0.15;
         let n = (p.u * 5.0 + w).sin() * 0.5 + (p.u * 2.3 - w * 1.7).sin() * 0.35 + (p.u * 9.0 + w * 2.9).sin() * 0.15;
-        let mut c = V(0.005, 0.012, 0.035) * (1.0 + 1.5 * p.v) + V(0.8, 0.9, 1.0) * (stars(p, self.t) * 0.5);
+        let mut c = V(0.005, 0.012, 0.035) * (1.0 + 1.5 * p.v) + hsv(0.45, 0.6, 1.0) * (stars(p, self.t) * 0.4);
         for curtain in 0..3 {
             let j = curtain as f32;
             let edge = self.ay * (0.05 + 0.22 * j - 0.25)
@@ -588,7 +588,7 @@ impl Scene {
             light += glow(d, 0.02) * 0.8;
             heads += soft(d, 0.009);
         }
-        self.secondary * (0.04 + stars(p, self.t) * 0.35) + self.primary * light + V::WHITE * heads
+        self.secondary * (0.04 + stars(p, self.t) * 0.35) + self.primary * (light + heads)
     }
 
     /// The two colors as liquids, their border turning slowly and breathing like the LEDs.
@@ -600,7 +600,7 @@ impl Scene {
         let color = mix(self.primary, self.secondary, smooth(-0.12, 0.12, side));
         let texture = 0.35 + 0.45 * fbm(p.x * 1.6 - w * 0.06, p.y * 1.6 + 4.0);
         let seam = mix(self.primary, self.secondary, 0.5);
-        (color * texture + mix(seam, V::WHITE, 0.4) * (glow(side, 0.02) * 0.9)) * k
+        (color * texture + seam * (glow(side, 0.02) * 0.9)) * k
     }
 
     /// Rings spreading from the middle on the LEDs' beat, in the hue the LEDs slowly shift
@@ -622,7 +622,7 @@ impl Scene {
             rings += glow(off, 0.01) * (1.0 - echo as f32 * 0.35);
         }
         let fade = 1.0 - 0.6 * r;
-        c = c + hue * ((rings * 0.7 + band * 0.2) * fade) + V::WHITE * (soft(p.r(), 0.05) * band * 0.15);
+        c = c + hue * ((rings * 0.7 + band * 0.2) * fade) + hue * (soft(p.r(), 0.05) * band * 0.15);
         let drops = 4;
         for i in 0..drops {
             let clock = w * 0.45 + i as f32 / drops as f32;
@@ -709,6 +709,29 @@ mod tests {
                 let b = render(&frame(effect, 3.37), size);
                 assert!(moves(effect));
                 assert_ne!(a, b, "{effect:?} on {size:?} holds still");
+            }
+        }
+    }
+
+    #[test]
+    fn one_color_effects_show_only_shades_of_that_color() {
+        // The LEDs show Static, Breathing and Strobe as the primary color, dimmer or brighter,
+        // never whiter. So must the screens.
+        let primary = Rgb::new(224, 27, 36);
+        for effect in [Effect::Static, Effect::Breathing, Effect::Strobe] {
+            for t in [0.0, 0.3, 1.1, 2.6] {
+                let mut params = *frame(effect, t).params();
+                params.primary = primary;
+                let image = render(&EffectFrame::at(params, t), CASE);
+                if effect == Effect::Static {
+                    let brightest = image.pixels().map(|p| p[0]).max().unwrap_or(0);
+                    assert!(brightest > 200, "Static at {t} is dim");
+                }
+                for p in image.pixels().filter(|p| p[0] > 40) {
+                    let (r, g, b) = (f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
+                    let (gr, br) = (g / r, b / r);
+                    assert!((gr - 27.0 / 224.0).abs() < 0.03 && (br - 36.0 / 224.0).abs() < 0.03, "{effect:?} at {t}: {p:?}");
+                }
             }
         }
     }
