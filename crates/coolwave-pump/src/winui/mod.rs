@@ -578,7 +578,9 @@ impl PumpPage {
             parts::BaseKey::Backdrop(background) => {
                 let backdrop = parts::backdrop_of(&mut self.backdrop, *background, size);
                 let layout = Layout { widgets: key.widgets.clone(), background: *background, size };
-                crate::panel::dashboard(&readings, &layout, &backdrop)
+                let opaque: image::RgbImage =
+                    image::buffer::ConvertBuffer::convert(&crate::panel::dashboard(&readings, &layout, &backdrop));
+                opaque
             }
             parts::BaseKey::Picture(id, region) => {
                 let wanted = (*id, *region);

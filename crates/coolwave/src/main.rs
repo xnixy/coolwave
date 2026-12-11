@@ -15,8 +15,7 @@ fn main() -> std::process::ExitCode {
     if args.next().as_deref() == Some("ctl") {
         return control::client::run(args.collect());
     }
-    let code = linux::run();
-    std::process::ExitCode::from(code.get())
+    linux::run()
 }
 
 #[cfg(windows)]

@@ -437,6 +437,10 @@ trait Device {
     fn disconnect(&mut self);
     fn leds(&self, cfg: &Config) -> usize;
     fn render(&mut self, f: &Frame) -> io::Result<()>;
+    /// Whether the last `render` sent a frame to the device; the frame rate shown counts these.
+    fn sent(&self) -> bool {
+        true
+    }
     /// Extra status published after connecting (e.g. the zone list).
     fn publish(&self, _s: &mut Status) {}
     /// Periodic non-lighting work (fan control), called every loop.
@@ -536,7 +540,9 @@ fn run_device<D: Device>(ctx: Ctx, mut dev: D) {
             }
             last_gen = generation;
             last_push = Instant::now();
-            fps_win.1 += 1;
+            if dev.sent() {
+                fps_win.1 += 1;
+            }
         }
         if fps_win.0.elapsed() >= Duration::from_secs(1) {
             let fps = fps_win.1 as f32 / fps_win.0.elapsed().as_secs_f32();
@@ -789,6 +795,8 @@ struct GpuDev {
     last_frame: Option<Instant>,
     /// Hardware mode currently programmed (to avoid rewriting it every frame).
     hw_active: Option<(GpuHardware, Rgb, Rgb)>,
+    /// Whether the last frame was written (its I2C frame cap skips most).
+    sent: bool,
 }
 
 impl Device for GpuDev {
@@ -813,7 +821,11 @@ impl Device for GpuDev {
     fn leds(&self, _cfg: &Config) -> usize {
         self.dev.as_ref().map(|d| d.led_count).unwrap_or(0)
     }
+    fn sent(&self) -> bool {
+        self.sent
+    }
     fn render(&mut self, f: &Frame) -> io::Result<()> {
+        self.sent = false;
         let dev = self.dev.as_mut().expect("connected");
         if let (Some(hw), false) = (f.cfg.gpu_hardware, f.identifying()) {
             let key = (hw, f.params.primary, f.params.secondary);
@@ -835,6 +847,7 @@ impl Device for GpuDev {
             return Ok(());
         }
         self.last_frame = Some(Instant::now());
+        self.sent = true;
         let colors: Vec<Rgb> = match f.identify(Identify::Gpu) {
             Some(c) => vec![c; dev.led_count],
             None => (0..dev.led_count).map(|i| f.strip(0, i, dev.led_count, 100)).collect(),

@@ -57,28 +57,14 @@ pub fn install() -> std::io::Result<()> {
 
 /// Tray icon pixmaps (ARGB32, network byte order) decoded from the PNG renders.
 pub fn tray_pixmaps() -> Vec<ksni::Icon> {
-    use gtk::gdk;
-    use gtk::prelude::*;
     ICON_PNGS
         .iter()
         .filter(|(s, _)| [16, 22, 24, 32, 48, 64].contains(s))
         .filter_map(|(_, png)| {
-            let tex = gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(png)).ok()?;
-            let (w, h) = (tex.width(), tex.height());
-            let stride = w as usize * 4;
-            let mut buf = vec![0u8; stride * h as usize];
-            tex.download(&mut buf, stride);
-            // GDK gives premultiplied B,G,R,A (little-endian ARGB32); SNI wants straight A,R,G,B.
-            let data = buf
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|p| {
-                    let a = p[3] as u32;
-                    let un = |c: u8| ((c as u32 * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8;
-                    [p[3], un(p[2]), un(p[1]), un(p[0])]
-                })
-                .collect();
+            let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.to_rgba8();
+            let (w, h) = (image.width() as i32, image.height() as i32);
+            // RGBA to the straight A,R,G,B that StatusNotifierItem wants.
+            let data = image.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
             Some(ksni::Icon { width: w, height: h, data })
         })
         .collect()

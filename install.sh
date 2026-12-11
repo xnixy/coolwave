@@ -28,7 +28,8 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # Questions must read the terminal even when this script arrives through a pipe.
 ask_yes() {
     prompt="$1"; default="$2"
-    if [ ! -r /dev/tty ]; then [ "$default" = y ]; return; fi
+    # /dev/tty exists without a terminal too; only opening it tells.
+    if ! (true < /dev/tty) 2>/dev/null; then [ "$default" = y ]; return; fi
     printf '%s ' "$prompt" > /dev/tty
     read -r answer < /dev/tty || answer=""
     case "${answer:-$default}" in [Yy]*) return 0 ;; *) return 1 ;; esac
@@ -40,33 +41,39 @@ ask_yes() {
 if have sudo; then SUDO="sudo"; elif have pkexec; then SUDO="pkexec"; else die "need sudo or pkexec for the system part"; fi
 
 # ------------------------------------------------------------------ build dependencies
+# The window is drawn with GPUI: it links xkbcommon and XCB, and loads Wayland's client library,
+# fontconfig and the Vulkan loader when it opens.
 install_deps() {
     if have dnf; then
-        $SUDO dnf install -y gcc pkgconf-pkg-config gtk4-devel libadwaita-devel git ffmpeg-free || \
-        $SUDO dnf install -y gcc pkgconf-pkg-config gtk4-devel libadwaita-devel git
+        set -- gcc pkgconf-pkg-config libxkbcommon-x11-devel libxcb-devel wayland-devel vulkan-loader fontconfig git
+        $SUDO dnf install -y "$@" ffmpeg-free || $SUDO dnf install -y "$@"
     elif have apt-get; then
         $SUDO apt-get update
-        $SUDO apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev git ffmpeg
+        $SUDO apt-get install -y build-essential pkg-config libxkbcommon-x11-dev libxcb1-dev libwayland-dev \
+            libvulkan1 fontconfig git ffmpeg
     elif have zypper; then
-        $SUDO zypper --non-interactive install gcc pkgconf-pkg-config gtk4-devel libadwaita-devel git ffmpeg
+        $SUDO zypper --non-interactive install gcc pkgconf-pkg-config libxkbcommon-x11-devel libxcb-devel \
+            wayland-devel libvulkan1 fontconfig git ffmpeg
     elif have pacman; then
-        $SUDO pacman -S --needed --noconfirm base-devel pkgconf gtk4 libadwaita git ffmpeg
+        $SUDO pacman -S --needed --noconfirm base-devel pkgconf libxkbcommon-x11 libxcb wayland vulkan-icd-loader \
+            fontconfig git ffmpeg
     else
-        die "unknown package manager: install a C compiler, pkg-config, GTK 4.14+ and libadwaita 1.5+ dev packages, then rerun"
+        die "unknown package manager: install a C compiler, pkg-config, and the xkbcommon-x11, xcb and wayland dev packages, then rerun"
     fi
 }
 
 deps_ok() {
     have cc && have pkg-config && have git &&
-        pkg-config --atleast-version=4.14 gtk4 2>/dev/null &&
-        pkg-config --atleast-version=1.5 libadwaita-1 2>/dev/null
+        pkg-config --exists xkbcommon-x11 xcb wayland-client 2>/dev/null
 }
 
 if [ "${COOLWAVE_NO_DEPS:-0}" != 1 ] && ! deps_ok; then
-    say "Installing build dependencies (GTK 4, libadwaita, compiler)"
+    say "Installing build dependencies (xkbcommon, XCB, Wayland, compiler)"
     install_deps
 fi
-deps_ok || die "GTK 4.14+ and libadwaita 1.5+ development files are required"
+deps_ok || die "the xkbcommon-x11, xcb and wayland-client development files are required"
+have ldconfig && ! ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1' &&
+    warn "no Vulkan loader found (libvulkan.so.1): the window needs Vulkan; the tray and lights work without it"
 have ffmpeg || warn "ffmpeg not found: the pump screen needs it for photos and videos"
 
 if ! have cargo; then
@@ -101,8 +108,11 @@ cargo build --release --locked -p coolwave -p coolwave-fanctl
 
 # ------------------------------------------------------------------ install for this user
 say "Installing Coolwave to $BIN_DIR"
-# Ask a running instance to quit so the binary can be replaced cleanly.
-if have gdbus && gdbus call --session --dest "$APP_ID" --object-path /io/github/xnixy/Coolwave \
+# Ask a running instance to quit so the binary can be replaced cleanly. Versions before the GPUI
+# window answer GTK's D-Bus action instead of the control socket.
+if [ -x "$BIN_DIR/coolwave" ] && "$BIN_DIR/coolwave" ctl quit >/dev/null 2>&1; then
+    sleep 1
+elif have gdbus && gdbus call --session --dest "$APP_ID" --object-path /io/github/xnixy/Coolwave \
         --method org.gtk.Actions.Activate quit '[]' '{}' >/dev/null 2>&1; then
     sleep 1
 fi

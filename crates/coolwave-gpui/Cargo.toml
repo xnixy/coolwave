@@ -1,0 +1,19 @@
+[package]
+name = "coolwave-gpui"
+version = "0.1.0"
+edition = "2024"
+description = "Coolwave's Linux window in GPUI, in the look Guesthouse's window has: its theme, frame, titlebar, sidebar, cards and controls"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+# On Linux GPUI draws with Vulkan (wgpu) and talks Wayland or X11, whichever the session has.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "0.3.0", default-features = false }
+gpui_platform_linux = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
+# Whether the compositor offers blur (`desktop`).
+wayland-client = "0.31"
+# Hyprland's answer about its blur (`desktop/compositor.rs`).
+serde_json = "1"

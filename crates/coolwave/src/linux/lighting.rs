@@ -1,279 +1,373 @@
-use adw::prelude::*;
+//! The Lighting page: the effect every device plays in sync, the devices, the motherboard's headers
+//! and the EURUX fans' own colors.
+
+use super::core::{Core, Shared, lock};
+use coolwave_core::Rgb;
 use coolwave_core::effects::Effect;
-use coolwave_core::engine::{Engine, FanPort, GpuHardware, Identify, ZoneCfg};
+use coolwave_core::engine::{DeviceStatus, GpuHardware, Identify, ZoneCfg};
 use coolwave_core::ene::HARDWARE_MODES;
 use coolwave_core::eurux::FanColors;
-use coolwave_core::Rgb;
-use gtk::{gdk, glib};
+use coolwave_gpui::components::{
+    BtnKind, button, card, card_title, chips, choices, hint, icon_button, setting_row, stat_tile, stepper,
+    toggle_switch, wide_row,
+};
+use coolwave_gpui::controls::{color_button, select, slider};
+use coolwave_gpui::gpui::prelude::FluentBuilder;
+use coolwave_gpui::gpui::{
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use coolwave_gpui::Palette;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
-fn to_rgb(c: &gdk::RGBA) -> Rgb {
-    let f = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Rgb::new(f(c.red()), f(c.green()), f(c.blue()))
+/// What the page keeps between frames: which fan ports are open.
+#[derive(Default)]
+pub struct Ui {
+    open_ports: BTreeSet<usize>,
 }
 
-fn to_rgba(c: Rgb) -> gdk::RGBA {
-    gdk::RGBA::new(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0)
+fn rgb_of(c: Rgb) -> [u8; 3] {
+    [c.r, c.g, c.b]
 }
 
-fn color_button(c: Rgb) -> gtk::ColorDialogButton {
-    let b = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::builder().with_alpha(false).build()));
-    b.set_rgba(&to_rgba(c));
-    b.set_valign(gtk::Align::Center);
-    b
+fn of_rgb([r, g, b]: [u8; 3]) -> Rgb {
+    Rgb::new(r, g, b)
 }
 
-fn identify_button(engine: &Rc<Engine>, zone: Identify) -> gtk::Button {
-    let b = gtk::Button::builder()
-        .icon_name("find-location-symbolic")
-        .tooltip_text("Identify: blink this zone white for 5 seconds")
-        .valign(gtk::Align::Center)
-        .css_classes(["flat"])
-        .build();
-    let engine = engine.clone();
-    b.connect_clicked(move |_| engine.identify(zone, 5));
-    b
+fn connected(d: &DeviceStatus) -> bool {
+    d.state.starts_with("Connected")
 }
 
-fn scale_row(title: &str, subtitle: &str, min: f64, max: f64, step: f64, value: f64) -> (adw::ActionRow, gtk::Scale) {
-    let s = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, step);
-    s.set_value(value);
-    s.set_hexpand(true);
-    s.set_width_request(260);
-    s.set_valign(gtk::Align::Center);
-    let row = adw::ActionRow::builder().title(title).subtitle(subtitle).build();
-    row.add_suffix(&s);
-    (row, s)
+fn device_line(d: &DeviceStatus) -> String {
+    if connected(d) && d.fps > 0.0 { format!("{} · {:.0} fps", d.state, d.fps) } else { d.state.clone() }
 }
 
-struct FanButtons {
-    left: gtk::ColorDialogButton,
-    middle: gtk::ColorDialogButton,
-    right: gtk::ColorDialogButton,
+/// A button that blinks a zone white for 5 seconds.
+fn identify(id: &str, shared: &Shared, zone: Identify, p: &Palette) -> impl IntoElement {
+    let s = shared.clone();
+    icon_button(SharedString::from(format!("identify-{id}")), "◎", false, p, move |_, _| {
+        lock(&s).engine.identify(zone, 5);
+    })
 }
 
-impl FanButtons {
-    fn colors(&self) -> FanColors {
-        FanColors { left: to_rgb(&self.left.rgba()), middle: to_rgb(&self.middle.rgba()), right: to_rgb(&self.right.rgba()) }
+pub fn page(core: &mut Core, shared: &Shared, ui: &Rc<RefCell<Ui>>, p: &Palette) -> Div {
+    let cfg = core.engine.config();
+    let status = core.engine.status();
+    let devices = [&status.eurux, &status.aura, &status.gpu, &status.gjallar];
+    let connected_count = devices.iter().filter(|d| connected(d)).count();
+
+    let tiles = div()
+        .w_full()
+        .flex()
+        .gap(px(12.0))
+        .child(stat_tile("Effect", cfg.params.effect.name(), p))
+        .child(stat_tile("Devices", &format!("{connected_count} of 4 connected"), p))
+        .child(stat_tile("Brightness", &format!("{:.0}%", cfg.params.brightness * 100.0), p))
+        .child(stat_tile("Speed", &format!("{:.1}×", cfg.params.speed), p));
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(tiles)
+        .child(effect_card(core, shared, p))
+        .child(devices_card(core, shared, &status, p))
+        .child(headers_card(core, shared, &status, p))
+        .child(fans_card(core, shared, ui, p))
+}
+
+fn effect_card(core: &Core, shared: &Shared, p: &Palette) -> Div {
+    let cfg = core.engine.config();
+    let effects: Vec<(Effect, String)> = Effect::ALL.iter().map(|e| (*e, e.name().to_string())).collect();
+    let s = shared.clone();
+    let picker = chips("effect", &effects, Some(cfg.params.effect), p, move |effect, w, _| {
+        lock(&s).set_effect(effect);
+        w.refresh();
+    });
+
+    // Only the colors that do something. The GPU's own animations take both whatever the effect.
+    let gpu_hw = cfg.gpu_enabled && cfg.gpu_hardware.is_some();
+    let (uses_primary, uses_secondary) = cfg.params.effect.uses_colors();
+    let (uses_primary, uses_secondary) = (uses_primary || gpu_hw, uses_secondary || gpu_hw);
+    let mut colors = div().flex().items_center().gap(px(8.0));
+    if uses_primary {
+        let s = shared.clone();
+        colors = colors.child(color_button("color-primary", rgb_of(cfg.params.primary), p, move |c, _, _| {
+            lock(&s).engine.update(|cfg| cfg.params.primary = of_rgb(c));
+        }));
     }
+    if uses_secondary {
+        let s = shared.clone();
+        colors = colors.child(color_button("color-secondary", rgb_of(cfg.params.secondary), p, move |c, _, _| {
+            lock(&s).engine.update(|cfg| cfg.params.secondary = of_rgb(c));
+        }));
+    }
+    let colors_title = match (uses_primary, uses_secondary) {
+        (true, true) => "Primary · Secondary",
+        (true, false) => "Color",
+        _ => "Background",
+    };
+
+    let s = shared.clone();
+    let speed = slider("speed", cfg.params.speed, 0.1, 5.0, 0.1, format!("{:.1}×", cfg.params.speed), p, move |v, _, _| {
+        lock(&s).engine.update(|c| c.params.speed = v);
+    });
+    let s = shared.clone();
+    let brightness_pct = (cfg.params.brightness * 100.0).round();
+    let brightness = slider("brightness", brightness_pct, 0.0, 100.0, 1.0, format!("{brightness_pct:.0}%"), p, move |v, _, _| {
+        lock(&s).engine.update(|c| c.params.brightness = v / 100.0);
+    });
+
+    card(p)
+        .child(card_title("Effect", "Applied to every enabled device, in sync", p))
+        .child(picker)
+        .when(uses_primary || uses_secondary, |d| d.child(setting_row("Colors", colors_title, colors, p)))
+        .child(wide_row("Speed", "", speed, p))
+        .child(wide_row("Brightness", "", brightness, p))
 }
 
-pub fn build(engine: Rc<Engine>, layout: &[FanPort]) -> gtk::Widget {
-    let page = adw::PreferencesPage::new();
-    let cfg = engine.config();
-
-    // ---------------------------------------------------------- Effect
-    let fx = adw::PreferencesGroup::builder().title("Effect").description("Applied to every enabled device, in sync").build();
-    let names: Vec<&str> = Effect::ALL.iter().map(|e| e.name()).collect();
-    let effect_row = adw::ComboRow::builder().title("Effect").model(&gtk::StringList::new(&names)).build();
-    effect_row.set_selected(Effect::ALL.iter().position(|e| *e == cfg.params.effect).unwrap_or(0) as u32);
-    let primary = color_button(cfg.params.primary);
-    let secondary = color_button(cfg.params.secondary);
-    let colors_row = adw::ActionRow::builder().title("Colors").subtitle("Primary · Secondary").build();
-    colors_row.add_suffix(&primary);
-    colors_row.add_suffix(&secondary);
-    let (speed_row, speed) = scale_row("Speed", "", 0.1, 5.0, 0.1, cfg.params.speed as f64);
-    let (bright_row, brightness) = scale_row("Brightness", "", 0.0, 100.0, 1.0, (cfg.params.brightness * 100.0) as f64);
-    fx.add(&effect_row);
-    fx.add(&colors_row);
-    fx.add(&speed_row);
-    fx.add(&bright_row);
-    page.add(&fx);
-
-    // Only offer the colors that do something. Reads the engine rather than the widgets
-    // because the tray can change the effect too.
-    let sync_colors = Rc::new(glib::clone!(#[strong] engine, #[strong] colors_row, #[strong] primary, #[strong] secondary, move || {
-        let cfg = engine.config();
-        // The GPU's built-in animations take both colors whatever the effect is.
-        let gpu_hw = cfg.gpu_enabled && cfg.gpu_hardware.is_some();
-        let (p, s) = cfg.params.effect.uses_colors();
-        let (p, s) = (p || gpu_hw, s || gpu_hw);
-        primary.set_visible(p);
-        secondary.set_visible(s);
-        colors_row.set_visible(p || s);
-        colors_row.set_subtitle(match (p, s) {
-            (true, true) => "Primary · Secondary",
-            (true, false) => "Color",
-            _ => "Background",
+fn devices_card(core: &Core, shared: &Shared, status: &coolwave_core::engine::Status, p: &Palette) -> Div {
+    let cfg = core.engine.config();
+    type Flag = fn(&mut coolwave_core::engine::Config, bool);
+    let rows: [(&str, &str, &DeviceStatus, bool, Flag, Option<Identify>); 4] = [
+        ("eurux", "ROG EURUX fans", &status.eurux, cfg.eurux_enabled, |c, on| c.eurux_enabled = on, None),
+        ("aura", "Motherboard, AIO and Polymo panel", &status.aura, cfg.aura_enabled, |c, on| c.aura_enabled = on, None),
+        ("gpu", "ROG Astral RTX 5090", &status.gpu, cfg.gpu_enabled, |c, on| c.gpu_enabled = on, Some(Identify::Gpu)),
+        ("gjallar", "ROG Gjallar soundbar", &status.gjallar, cfg.gjallar_enabled, |c, on| c.gjallar_enabled = on, Some(Identify::Gjallar)),
+    ];
+    let mut card = card(p).child(card_title("Devices", "Each one plays the effect while it is on", p));
+    for (id, title, device, on_now, set, zone) in rows {
+        let s = shared.clone();
+        let switch = toggle_switch(SharedString::from(format!("dev-{id}")), on_now, true, p, move |on, w, _| {
+            lock(&s).engine.update(|c| set(c, on));
+            w.refresh();
         });
-    }));
-    sync_colors();
-
-    effect_row.connect_selected_notify(glib::clone!(#[strong] engine, #[strong] sync_colors, move |r| {
-        let e = Effect::ALL[(r.selected() as usize).min(Effect::ALL.len() - 1)];
-        engine.update(|c| c.params.effect = e);
-        sync_colors();
-    }));
-    primary.connect_rgba_notify(glib::clone!(#[strong] engine, move |b| {
-        let c = to_rgb(&b.rgba());
-        engine.update(|cfg| cfg.params.primary = c);
-    }));
-    secondary.connect_rgba_notify(glib::clone!(#[strong] engine, move |b| {
-        let c = to_rgb(&b.rgba());
-        engine.update(|cfg| cfg.params.secondary = c);
-    }));
-    speed.connect_value_changed(glib::clone!(#[strong] engine, move |s| {
-        let v = s.value() as f32;
-        engine.update(|c| c.params.speed = v);
-    }));
-    brightness.connect_value_changed(glib::clone!(#[strong] engine, move |s| {
-        let v = (s.value() / 100.0) as f32;
-        engine.update(|c| c.params.brightness = v);
-    }));
-
-    // ---------------------------------------------------------- Devices
-    let devices = adw::PreferencesGroup::builder().title("Devices").build();
-    let eurux_row = adw::SwitchRow::builder().title("ROG EURUX fans").active(cfg.eurux_enabled).build();
-    let aura_row = adw::SwitchRow::builder().title("Motherboard, AIO and Polymo panel").active(cfg.aura_enabled).build();
-    let gpu_row = adw::SwitchRow::builder().title("ROG Astral RTX 5090").active(cfg.gpu_enabled).build();
-    gpu_row.add_suffix(&identify_button(&engine, Identify::Gpu));
-    let gjallar_row = adw::SwitchRow::builder().title("ROG Gjallar soundbar").active(cfg.gjallar_enabled).build();
-    gjallar_row.add_suffix(&identify_button(&engine, Identify::Gjallar));
-    for r in [&eurux_row, &aura_row, &gpu_row, &gjallar_row] {
-        devices.add(r);
-    }
-    // GPU: synced software effect or the card's own animation
-    let mut gpu_names = vec!["Synced with Coolwave effect"];
-    gpu_names.extend(HARDWARE_MODES.iter().map(|(_, n)| *n));
-    let gpu_mode = adw::ComboRow::builder()
-        .title("GPU animation")
-        .subtitle("Built-in animations run on the card itself (smoothest)")
-        .model(&gtk::StringList::new(&gpu_names))
-        .build();
-    let gpu_speed = adw::ComboRow::builder()
-        .title("GPU animation speed")
-        .model(&gtk::StringList::new(&["Fastest", "Fast", "Normal", "Slow", "Slowest"]))
-        .selected(2)
-        .build();
-    if let Some(hw) = cfg.gpu_hardware {
-        if let Some(i) = HARDWARE_MODES.iter().position(|(m, _)| *m == hw.mode) {
-            gpu_mode.set_selected(i as u32 + 1);
-        }
-        gpu_speed.set_selected(hw.speed.min(4) as u32);
-    }
-    gpu_speed.set_visible(gpu_mode.selected() > 0);
-    devices.add(&gpu_mode);
-    devices.add(&gpu_speed);
-    let push_gpu = Rc::new(glib::clone!(#[strong] engine, #[strong] gpu_mode, #[strong] gpu_speed, #[strong] sync_colors, move || {
-        let sel = gpu_mode.selected() as usize;
-        gpu_speed.set_visible(sel > 0);
-        let hw = (sel > 0).then(|| GpuHardware { mode: HARDWARE_MODES[sel - 1].0, speed: gpu_speed.selected() as u8, direction: 0 });
-        engine.update(|c| c.gpu_hardware = hw);
-        sync_colors();
-    }));
-    gpu_mode.connect_selected_notify(glib::clone!(#[strong] push_gpu, move |_| push_gpu()));
-    gpu_speed.connect_selected_notify(glib::clone!(#[strong] push_gpu, move |_| push_gpu()));
-    page.add(&devices);
-    eurux_row.connect_active_notify(glib::clone!(#[strong] engine, move |r| {
-        let on = r.is_active();
-        engine.update(|c| c.eurux_enabled = on);
-    }));
-    aura_row.connect_active_notify(glib::clone!(#[strong] engine, move |r| {
-        let on = r.is_active();
-        engine.update(|c| c.aura_enabled = on);
-    }));
-    gpu_row.connect_active_notify(glib::clone!(#[strong] engine, #[strong] sync_colors, move |r| {
-        let on = r.is_active();
-        engine.update(|c| c.gpu_enabled = on);
-        sync_colors();
-    }));
-    gjallar_row.connect_active_notify(glib::clone!(#[strong] engine, move |r| {
-        let on = r.is_active();
-        engine.update(|c| c.gjallar_enabled = on);
-    }));
-
-    // ---------------------------------------------------------- Motherboard zones (filled once the controller reports them)
-    let zones = adw::PreferencesGroup::builder()
-        .title("Motherboard headers")
-        .description("Turn off headers with nothing connected and set real LED counts — fewer LEDs means smoother effects")
-        .build();
-    page.add(&zones);
-    let zones_built = Rc::new(RefCell::new(false));
-
-    // ---------------------------------------------------------- EURUX per-fan colors
-    let custom = adw::PreferencesGroup::builder()
-        .title("Per-fan colors")
-        .description("Used instead of the effect when the effect is Static")
-        .build();
-    let custom_switch = adw::SwitchRow::builder().title("Use per-fan colors").active(cfg.eurux_custom.is_some()).build();
-    custom.add(&custom_switch);
-    let mut ports: Vec<Vec<FanButtons>> = Vec::new();
-    for (pi, port) in layout.iter().enumerate() {
-        let exp = adw::ExpanderRow::builder()
-            .title(&port.name)
-            .subtitle(format!("Port {} · {} fan{}", port.port + 1, port.fans, if port.fans == 1 { "" } else { "s" }))
-            .build();
-        exp.add_suffix(&identify_button(&engine, Identify::EuruxPort(port.port)));
-        let mut fans = Vec::new();
-        for f in 0..port.fans {
-            let row = adw::ActionRow::builder().title(format!("Fan {}", f + 1)).subtitle("Left · Middle · Right").build();
-            let saved = cfg.eurux_custom.as_ref().and_then(|c| c.get(pi)?.get(f).copied()).unwrap_or(FanColors::uniform(cfg.params.primary));
-            let fb = FanButtons { left: color_button(saved.left), middle: color_button(saved.middle), right: color_button(saved.right) };
-            row.add_suffix(&fb.left);
-            row.add_suffix(&fb.middle);
-            row.add_suffix(&fb.right);
-            exp.add_row(&row);
-            fans.push(fb);
-        }
-        custom.add(&exp);
-        ports.push(fans);
-    }
-    page.add(&custom);
-    let ports = Rc::new(ports);
-    let push_custom = Rc::new(glib::clone!(#[strong] engine, #[strong] ports, #[strong] custom_switch, move || {
-        let value = custom_switch
-            .is_active()
-            .then(|| ports.iter().map(|fans| fans.iter().map(FanButtons::colors).collect()).collect());
-        engine.update(|c| c.eurux_custom = value);
-    }));
-    custom_switch.connect_active_notify(glib::clone!(#[strong] push_custom, move |_| push_custom()));
-    for fans in ports.iter() {
-        for fb in fans {
-            for b in [&fb.left, &fb.middle, &fb.right] {
-                b.connect_rgba_notify(glib::clone!(#[strong] push_custom, move |_| push_custom()));
-            }
-        }
-    }
-
-    // ---------------------------------------------------------- live status
-    glib::timeout_add_seconds_local(1, glib::clone!(#[strong] engine, #[strong] sync_colors, move || {
-        sync_colors();
-        let st = engine.status();
-        let fmt = |d: &coolwave_core::engine::DeviceStatus| {
-            if d.state.starts_with("Connected") && d.fps > 0.0 { format!("{} · {:.0} fps", d.state, d.fps) } else { d.state.clone() }
+        let dot = if !on_now {
+            p.muted
+        } else if connected(device) {
+            p.green
+        } else {
+            p.amber
         };
-        eurux_row.set_subtitle(&fmt(&st.eurux));
-        aura_row.set_subtitle(&fmt(&st.aura));
-        gpu_row.set_subtitle(&fmt(&st.gpu));
-        gjallar_row.set_subtitle(&fmt(&st.gjallar));
-
-        if !*zones_built.borrow() && !st.aura_zones.is_empty() {
-            *zones_built.borrow_mut() = true;
-            for z in st.aura_zones {
-                let row = adw::ActionRow::builder().title(&z.name).subtitle(format!("Header {} · controller reports {} LEDs", z.index + 1, z.reported_leds)).build();
-                let saved = engine.config().aura_zones.get(&z.index).copied().unwrap_or_default();
-                let count = gtk::SpinButton::with_range(1.0, 500.0, 1.0);
-                count.set_value(saved.leds.unwrap_or(z.reported_leds) as f64);
-                count.set_valign(gtk::Align::Center);
-                let on = gtk::Switch::builder().active(saved.enabled).valign(gtk::Align::Center).build();
-                row.add_suffix(&identify_button(&engine, Identify::Aura(z.index)));
-                row.add_suffix(&count);
-                row.add_suffix(&on);
-                let idx = z.index;
-                let apply = Rc::new(glib::clone!(#[strong] engine, #[strong] count, #[strong] on, move || {
-                    let zc = ZoneCfg { enabled: on.is_active(), leds: Some(count.value() as u16) };
-                    engine.update(|c| {
-                        c.aura_zones.insert(idx, zc);
-                    });
-                }));
-                count.connect_value_changed(glib::clone!(#[strong] apply, move |_| apply()));
-                on.connect_active_notify(glib::clone!(#[strong] apply, move |_| apply()));
-                zones.add(&row);
-            }
+        let mut right = div().flex().items_center().gap(px(8.0));
+        if let Some(zone) = zone {
+            right = right.child(identify(id, shared, zone, p));
         }
-        glib::ControlFlow::Continue
-    }));
+        card = card.child(
+            div()
+                .w_full()
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(div().flex_shrink_0().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(title))
+                        .child(div().truncate().text_size(px(11.5)).text_color(p.subtext).child(device_line(device))),
+                )
+                .child(right.child(switch)),
+        );
+    }
 
-    page.upcast()
+    // The GPU: the synced effect, or one of the card's own animations.
+    let mut names = vec!["Synced with Coolwave effect".to_string()];
+    names.extend(HARDWARE_MODES.iter().map(|(_, n)| n.to_string()));
+    let picked = cfg
+        .gpu_hardware
+        .and_then(|hw| HARDWARE_MODES.iter().position(|(m, _)| *m == hw.mode).map(|i| i + 1))
+        .unwrap_or(0);
+    let s = shared.clone();
+    let speed_now = cfg.gpu_hardware.map_or(2, |hw| hw.speed.min(4));
+    let mode = select("gpu-mode", &names, picked, p, move |index, w, _| {
+        let hw = (index > 0).then(|| GpuHardware { mode: HARDWARE_MODES[index - 1].0, speed: speed_now, direction: 0 });
+        lock(&s).engine.update(|c| c.gpu_hardware = hw);
+        w.refresh();
+    });
+    card = card.child(setting_row("GPU animation", "Built-in animations run on the card itself (smoothest)", mode, p));
+    if let Some(hw) = cfg.gpu_hardware {
+        let s = shared.clone();
+        let speeds = [(0u8, "Fastest"), (1, "Fast"), (2, "Normal"), (3, "Slow"), (4, "Slowest")];
+        let pick = choices("gpu-speed", &speeds, Some(hw.speed.min(4)), true, p, move |speed, w, _| {
+            lock(&s).engine.update(|c| {
+                if let Some(hw) = c.gpu_hardware.as_mut() {
+                    hw.speed = speed;
+                }
+            });
+            w.refresh();
+        });
+        card = card.child(setting_row("GPU animation speed", "", pick, p));
+    }
+    card
+}
+
+fn headers_card(core: &Core, shared: &Shared, status: &coolwave_core::engine::Status, p: &Palette) -> Div {
+    let cfg = core.engine.config();
+    let mut card = card(p).child(card_title(
+        "Motherboard headers",
+        "Turn off headers with nothing connected and set real LED counts — fewer LEDs means smoother effects",
+        p,
+    ));
+    if status.aura_zones.is_empty() {
+        return card.child(hint(
+            if cfg.aura_enabled { "Waiting for the motherboard's controller to list its headers…" } else { "Turn on the motherboard's lighting to set its headers." },
+            p,
+        ));
+    }
+    for zone in &status.aura_zones {
+        let saved = cfg.aura_zones.get(&zone.index).copied().unwrap_or_default();
+        let leds = saved.leds.unwrap_or(zone.reported_leds);
+        let index = zone.index;
+        let s = shared.clone();
+        let count = stepper(&format!("leds-{index}"), i64::from(leds), 1, 500, 10, " LEDs", p, move |n, w, _| {
+            lock(&s).engine.update(|c| {
+                let z = c.aura_zones.entry(index).or_insert(ZoneCfg { enabled: saved.enabled, leds: None });
+                z.leds = Some(n as u16);
+            });
+            w.refresh();
+        });
+        let s = shared.clone();
+        let switch = toggle_switch(SharedString::from(format!("zone-{index}")), saved.enabled, true, p, move |on, w, _| {
+            lock(&s).engine.update(|c| {
+                c.aura_zones.insert(index, ZoneCfg { enabled: on, leds: Some(leds) });
+            });
+            w.refresh();
+        });
+        card = card.child(setting_row(
+            &zone.name,
+            &format!("Header {} · controller reports {} LEDs", zone.index + 1, zone.reported_leds),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(identify(&format!("aura-{index}"), shared, Identify::Aura(index), p))
+                .child(count)
+                .child(switch),
+            p,
+        ));
+    }
+    card
+}
+
+fn fans_card(core: &Core, shared: &Shared, ui: &Rc<RefCell<Ui>>, p: &Palette) -> Div {
+    let cfg = core.engine.config();
+    let layout = &core.settings.fan_layout;
+    let custom_on = cfg.eurux_custom.is_some();
+    // What the window shows: the saved colors, or the primary color where none is saved.
+    let current: Vec<Vec<FanColors>> = layout
+        .iter()
+        .enumerate()
+        .map(|(pi, port)| {
+            (0..port.fans)
+                .map(|f| {
+                    cfg.eurux_custom.as_ref().and_then(|c| c.get(pi)?.get(f).copied()).unwrap_or(FanColors::uniform(cfg.params.primary))
+                })
+                .collect()
+        })
+        .collect();
+
+    let s = shared.clone();
+    let start = current.clone();
+    let switch = toggle_switch("custom-fans", custom_on, true, p, move |on, w, _| {
+        let value = on.then(|| start.clone());
+        lock(&s).engine.update(|c| c.eurux_custom = value);
+        w.refresh();
+    });
+    let mut card = card(p)
+        .child(card_title("Per-fan colors", "Used instead of the effect when the effect is Static", p))
+        .child(setting_row("Use per-fan colors", "Left, middle and right of each fan", switch, p));
+
+    for (pi, port) in layout.iter().enumerate() {
+        let open = ui.borrow().open_ports.contains(&pi);
+        let toggle_ui = ui.clone();
+        let hover = p.hover_bg;
+        let header = div()
+            .id(SharedString::from(format!("port-{pi}")))
+            .w_full()
+            .py(px(8.0))
+            .border_t_1()
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.bg(hover))
+            .on_click(move |_, w, _| {
+                let mut ui = toggle_ui.borrow_mut();
+                if !ui.open_ports.remove(&pi) {
+                    ui.open_ports.insert(pi);
+                }
+                w.refresh();
+            })
+            .child(div().w(px(14.0)).text_size(px(10.0)).text_color(p.subtext).child(if open { "▼" } else { "▶" }))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(port.name.clone()))
+                    .child(div().text_size(px(11.5)).text_color(p.subtext).child(format!(
+                        "Port {} · {} fan{}",
+                        port.port + 1,
+                        port.fans,
+                        if port.fans == 1 { "" } else { "s" }
+                    ))),
+            )
+            .child(identify(&format!("port-{pi}"), shared, Identify::EuruxPort(port.port), p));
+        card = card.child(header);
+        if !open {
+            continue;
+        }
+        for f in 0..port.fans {
+            let fan = current[pi][f];
+            let mut row = div().flex().items_center().gap(px(8.0));
+            for (side, color) in [(0usize, fan.left), (1, fan.middle), (2, fan.right)] {
+                let s = shared.clone();
+                let base = current.clone();
+                row = row.child(color_button(&format!("fan-{pi}-{f}-{side}"), rgb_of(color), p, move |c, _, _| {
+                    let mut all = base.clone();
+                    let target = &mut all[pi][f];
+                    match side {
+                        0 => target.left = of_rgb(c),
+                        1 => target.middle = of_rgb(c),
+                        _ => target.right = of_rgb(c),
+                    }
+                    lock(&s).engine.update(|cfg| cfg.eurux_custom = Some(all));
+                }));
+            }
+            card = card.child(
+                div().pl(px(26.0)).child(setting_row(&format!("Fan {}", f + 1), "Left · Middle · Right", row.when(!custom_on, |d| d.opacity(0.5)), p)),
+            );
+        }
+        let s = shared.clone();
+        let base = current.clone();
+        let primary = cfg.params.primary;
+        card = card.child(div().pl(px(26.0)).pb(px(4.0)).child(button(
+            SharedString::from(format!("port-{pi}-same")),
+            "All fans in this port: the effect's color",
+            BtnKind::Ghost,
+            custom_on,
+            p,
+            move |w, _| {
+                let mut all = base.clone();
+                for fan in &mut all[pi] {
+                    *fan = FanColors::uniform(primary);
+                }
+                lock(&s).engine.update(|cfg| cfg.eurux_custom = Some(all));
+                w.refresh();
+            },
+        )));
+    }
+    card
 }

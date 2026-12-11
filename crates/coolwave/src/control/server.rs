@@ -22,6 +22,22 @@ const MAX_CLIENTS: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// What `show` does: set by the app once its window can open.
+static SHOW: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Has `show` run `f`.
+pub fn on_show(f: impl Fn() + Send + Sync + 'static) {
+    let _ = SHOW.set(Box::new(f));
+}
+
+/// What `quit` does: set by the app.
+static QUIT: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Has `quit` run `f`.
+pub fn on_quit(f: impl Fn() + Send + Sync + 'static) {
+    let _ = QUIT.set(Box::new(f));
+}
+
 /// Owns the socket file; dropping it removes the file.
 pub struct Server {
     path: PathBuf,
@@ -127,6 +143,20 @@ fn execute(command: &Command, control: &Control) -> String {
         Command::PumpImage(path) => coolwave_pump::cover::show_image(path),
         Command::PumpClear => coolwave_pump::cover::clear(),
         Command::Status => return status_line(control),
+        Command::Show => match SHOW.get() {
+            Some(show) => {
+                show();
+                Ok(())
+            }
+            None => return "error: the window can't open".into(),
+        },
+        Command::Quit => match QUIT.get() {
+            Some(quit) => {
+                quit();
+                Ok(())
+            }
+            None => return "error: this app can't be quit from here".into(),
+        },
     };
     match outcome {
         Ok(()) => "ok".into(),

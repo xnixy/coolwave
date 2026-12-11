@@ -13,11 +13,25 @@ pub struct Settings {
     pub fan_layout: Vec<FanPort>,
     /// Keep effects running after the window is closed.
     pub run_in_background: bool,
+    /// How the Linux window looks.
+    pub appearance: Appearance,
+}
+
+/// How the Linux window looks, by the names its theme gives them. Empty is the default of each.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    /// "system", "dark" or "light".
+    pub theme: String,
+    /// "blue", "mauve" or "lavender".
+    pub accent: String,
+    /// "frosted-glass", "subtle" or "solid".
+    pub backdrop: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { lighting: Config::default(), fan_layout: default_layout(), run_in_background: true }
+        Self { lighting: Config::default(), fan_layout: default_layout(), run_in_background: true, appearance: Appearance::default() }
     }
 }
 

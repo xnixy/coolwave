@@ -48,6 +48,12 @@ pub fn run(words: Vec<String>) -> ExitCode {
     }
 }
 
+/// Asks the running app to show its window. `Err` when none answers.
+pub fn ask_show() -> Result<String, String> {
+    let path = socket_path().map_err(|e| e.to_string())?;
+    send(&path, "show", &Command::Show)
+}
+
 fn send(path: &Path, line: &str, command: &Command) -> Result<String, String> {
     let mut stream = connect(path).map_err(|e| format!("coolwave is not running ({e})"))?;
     let budget = command.reply_budget();

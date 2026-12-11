@@ -1,7 +1,7 @@
 # Coolwave
 
-Lighting, cooling and pump-screen control for ASUS ROG hardware on Linux — one GTK 4 /
-libadwaita app instead of Armoury Crate, OpenRGB and the ASUS LCD tool.
+Lighting, cooling and pump-screen control for ASUS ROG hardware on Linux — one app, drawn with
+GPUI, instead of Armoury Crate, OpenRGB and the ASUS LCD tool.
 
 - **Lighting** — one effect engine drives every device in sync: ROG EURUX fans (three zones
   per fan), Aura motherboard ARGB headers, the AIO (Q-Connector), the Polymo Lighting II panel,
@@ -21,8 +21,8 @@ curl -fsSL https://raw.githubusercontent.com/xnixy/coolwave/main/install.sh | sh
 
 The installer:
 
-1. installs build dependencies if needed (GTK 4.14+, libadwaita 1.5+, a C compiler; Fedora,
-   Debian/Ubuntu, openSUSE and Arch are supported) and Rust via rustup if `cargo` is missing,
+1. installs build dependencies if needed (xkbcommon, XCB and Wayland development files, the
+   Vulkan loader, a C compiler; Fedora, Debian/Ubuntu, openSUSE and Arch are supported) and Rust via rustup if `cargo` is missing,
 2. downloads the source to `~/.local/src/coolwave` and builds it,
 3. installs the app to `~/.local/bin/coolwave` with its launcher entry and icon,
 4. installs the root part with `sudo`: udev rules so your user can talk to the devices, the
@@ -137,8 +137,8 @@ cargo check -p coolwave --target x86_64-pc-windows-gnu    # the Windows build, f
 COOLWAVE_UI_PREVIEW=1 cargo run -p coolwave --features egui   # the Windows window on Linux, no devices touched
 ```
 
-Crates: `coolwave-core` (device drivers, effects engine, settings), `coolwave` (the GTK app on
-Linux, the egui app on Windows), `coolwave-ui` (the look shared with Blurman),
+Crates: `coolwave-core` (device drivers, effects engine, settings), `coolwave` (the GPUI app on
+Linux, the WinUI app on Windows), `coolwave-gpui` (the Linux window's look, shared with Guesthouse), `coolwave-ui` (the look shared with Blurman),
 `coolwave-fanctl` (root fan helper), `coolwave-pump` (pump screen, merged from
 [strix-lc-screen](https://github.com/xnixy/strix-lc-screen)). Protocol notes are in the doc
 comments at the top of `crates/coolwave-core/src/{eurux,aura,ene}.rs`.

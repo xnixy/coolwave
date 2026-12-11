@@ -16,9 +16,7 @@ use std::f32::consts::{PI, TAU};
 use std::ops::{Add, Mul};
 
 /// Scenes are drawn on a grid this many times coarser than the screen.
-const COARSE: usize = 2;
-/// The most threads one frame is split over.
-const MAX_THREADS: usize = 8;
+const COARSE: usize = 3;
 
 /// Every scene moves, even for Static and Gradient, whose LEDs hold still: a screen that never
 /// changes looks frozen, so those two drift slowly in their own colors.
@@ -31,20 +29,10 @@ pub fn render(frame: &EffectFrame, size: Size) -> RgbaImage {
     let (width, height) = (size.w as usize, size.h as usize);
     let (columns, rows) = (width.div_ceil(COARSE).max(1), height.div_ceil(COARSE).max(1));
     let scene = Scene::new(frame.params(), frame.time(), columns, rows);
-    let mut cells = vec![V::ZERO; columns * rows];
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_THREADS);
-    let band = rows.div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        for (index, chunk) in cells.chunks_mut(band * columns).enumerate() {
-            let scene = &scene;
-            scope.spawn(move || {
-                for (offset, cell) in chunk.iter_mut().enumerate() {
-                    let (row, column) = (index * band + offset / columns, offset % columns);
-                    *cell = scene.finish(scene.shade(scene.point(column, row)));
-                }
-            });
-        }
-    });
+    let cells: Vec<V> = (0..rows)
+        .flat_map(|row| (0..columns).map(move |column| (column, row)))
+        .map(|(column, row)| scene.finish(scene.shade(scene.point(column, row))))
+        .collect();
     upscale(&cells, columns, rows, width, height)
 }
 
@@ -85,7 +73,7 @@ fn mix(a: V, b: V, k: f32) -> V {
 
 fn hsv(h: f32, s: f32, v: f32) -> V {
     let h = h.rem_euclid(1.0) * 6.0;
-    let f = h - h.floor();
+    let f = h - floor_i(h) as f32;
     let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
     match h as u32 {
         0 => V(v, t, p),
@@ -154,14 +142,23 @@ fn cell_hash(x: f32, y: f32, salt: u32) -> f32 {
     hash((x as i32 as u32).wrapping_add(salt.wrapping_mul(7919)), (y as i32 as u32) ^ salt)
 }
 
-/// Smooth noise, 0..1.
+/// `x.floor()` as a whole number. `f32::floor` is a call into libm on the x86-64 baseline (its
+/// rounding instruction needs SSE4.1), and the noise takes several per pixel.
+fn floor_i(x: f32) -> i32 {
+    let i = x as i32;
+    if (i as f32) > x { i - 1 } else { i }
+}
+
+/// Smooth noise, 0..1: `cell_hash` at the four corners of `(x, y)`'s cell, eased between.
 fn noise(x: f32, y: f32) -> f32 {
-    let (cx, cy) = (x.floor(), y.floor());
+    let (ix, iy) = (floor_i(x), floor_i(y));
     let ease = |f: f32| f * f * (3.0 - 2.0 * f);
-    let (fx, fy) = (ease(x - cx), ease(y - cy));
-    let corner = |dx: f32, dy: f32| cell_hash(cx + dx, cy + dy, 1);
-    let top = corner(0.0, 0.0) + (corner(1.0, 0.0) - corner(0.0, 0.0)) * fx;
-    let bottom = corner(0.0, 1.0) + (corner(1.0, 1.0) - corner(0.0, 1.0)) * fx;
+    let (fx, fy) = (ease(x - ix as f32), ease(y - iy as f32));
+    // cell_hash(x, y, 1), with the cell's whole numbers as they are.
+    let corner = |dx: i32, dy: i32| hash((ix.wrapping_add(dx) as u32).wrapping_add(7919), iy.wrapping_add(dy) as u32 ^ 1);
+    let (a, b, c, d) = (corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1));
+    let top = a + (b - a) * fx;
+    let bottom = c + (d - c) * fx;
     top + (bottom - top) * fy
 }
 
@@ -175,7 +172,7 @@ fn fbm(x: f32, y: f32) -> f32 {
 /// `density` of the squares so they don't line up. Returns how much the brightest dot lights
 /// `(x, y)`, and that dot's random number.
 fn dots(x: f32, y: f32, cell: f32, radius: f32, salt: u32, density: f32) -> (f32, f32) {
-    let (gx, gy) = ((x / cell).floor(), (y / cell).floor());
+    let (gx, gy) = (floor_i(x / cell) as f32, floor_i(y / cell) as f32);
     let mut best = (0.0f32, 0.0f32);
     for dy in -1..=1 {
         for dx in -1..=1 {
@@ -416,7 +413,7 @@ impl Scene {
     /// Stars that flare and fade at the strip's rhythm, over a drifting haze.
     fn twinkle(&self, p: P) -> V {
         let cell = 0.17;
-        let (gx, gy) = ((p.x / cell).floor(), (p.y / cell).floor());
+        let (gx, gy) = (floor_i(p.x / cell) as f32, floor_i(p.y / cell) as f32);
         let mut c = self.secondary * (0.03 + 0.07 * fbm(p.x * 0.8 + self.t * 0.03, p.y * 0.8));
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -643,25 +640,39 @@ impl Scene {
 
 /// Smooths the coarse grid up to the screen.
 fn upscale(cells: &[V], columns: usize, rows: usize, width: usize, height: usize) -> RgbaImage {
-    // For each screen row or column: the two cells it lies between, and how far along.
-    let spots = |pixels: usize, count: usize| -> Vec<(usize, usize, f32)> {
+    // For each screen row or column: the two cells it lies between, and how far along, out of 256.
+    let spots = |pixels: usize, count: usize| -> Vec<(usize, usize, u32)> {
         (0..pixels)
             .map(|pixel| {
                 let at = ((pixel as f32 + 0.5) * count as f32 / pixels as f32 - 0.5).clamp(0.0, count as f32 - 1.0);
                 let low = at.floor() as usize;
-                (low, (low + 1).min(count - 1), at - low as f32)
+                (low, (low + 1).min(count - 1), ((at - low as f32) * 256.0).round() as u32)
             })
             .collect()
     };
     let (across_spots, down_spots) = (spots(width, columns), spots(height, rows));
+    let bytes: Vec<[u32; 3]> = cells.iter().map(|c| [to_byte(c.0).into(), to_byte(c.1).into(), to_byte(c.2).into()]).collect();
+    // Each row of cells stretched across the screen once, in 256ths; then each screen row is
+    // two of those mixed. Whole numbers: this runs for every pixel of every frame.
+    let wide: Vec<Vec<[u32; 3]>> = bytes
+        .chunks_exact(columns)
+        .map(|line| {
+            across_spots
+                .iter()
+                .map(|&(left, right, across)| {
+                    let (a, b) = (line[left], line[right]);
+                    [0, 1, 2].map(|i| a[i] * (256 - across) + b[i] * across)
+                })
+                .collect()
+        })
+        .collect();
     let mut image = RgbaImage::new(width as u32, height as u32);
     for (row, line) in image.chunks_exact_mut(width * 4).enumerate() {
         let (top, bottom, down) = down_spots[row];
-        for (pixel, &(left, right, across)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&across_spots) {
-            let upper = mix(cells[top * columns + left], cells[top * columns + right], across);
-            let lower = mix(cells[bottom * columns + left], cells[bottom * columns + right], across);
-            let c = mix(upper, lower, down);
-            pixel.copy_from_slice(&[to_byte(c.0), to_byte(c.1), to_byte(c.2), 255]);
+        let (upper, lower) = (&wide[top], &wide[bottom]);
+        for ((pixel, u), l) in line.as_chunks_mut::<4>().0.iter_mut().zip(upper).zip(lower) {
+            let mix = |i: usize| ((u[i] * (256 - down) + l[i] * down + 32768) >> 16) as u8;
+            *pixel = [mix(0), mix(1), mix(2), 255];
         }
     }
     image
@@ -674,6 +685,38 @@ fn to_byte(channel: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The noise as it was, with `f32::floor` and float corners.
+    fn noise_with_floats(x: f32, y: f32) -> f32 {
+        let (cx, cy) = (x.floor(), y.floor());
+        let ease = |f: f32| f * f * (3.0 - 2.0 * f);
+        let (fx, fy) = (ease(x - cx), ease(y - cy));
+        let corner = |dx: f32, dy: f32| cell_hash(cx + dx, cy + dy, 1);
+        let top = corner(0.0, 0.0) + (corner(1.0, 0.0) - corner(0.0, 0.0)) * fx;
+        let bottom = corner(0.0, 1.0) + (corner(1.0, 1.0) - corner(0.0, 1.0)) * fx;
+        top + (bottom - top) * fy
+    }
+
+    #[test]
+    fn the_whole_number_floor_is_floor() {
+        for k in -40_000..40_000 {
+            let x = k as f32 * 0.013_7;
+            assert_eq!(floor_i(x) as f32, x.floor(), "{x}");
+        }
+        for x in [-1.0, -0.0, 0.0, 1.0, -2.5, 2.5, 1e6, -1e6, f32::EPSILON, -f32::EPSILON] {
+            assert_eq!(floor_i(x) as f32, x.floor(), "{x}");
+        }
+    }
+
+    #[test]
+    fn the_noise_is_unchanged() {
+        for i in -300..300 {
+            for j in -40..40 {
+                let (x, y) = (i as f32 * 0.071 + 0.003, j as f32 * 0.53 - 0.2);
+                assert_eq!(noise(x, y).to_bits(), noise_with_floats(x, y).to_bits(), "({x}, {y})");
+            }
+        }
+    }
 
     const PUMP: Size = Size::new(720.0, 720.0);
     const CASE: Size = Size::new(1920.0, 462.0);

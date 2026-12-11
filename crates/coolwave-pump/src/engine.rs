@@ -156,12 +156,6 @@ impl Controller {
             .map(|name| name.to_string_lossy().into_owned())
     }
 
-    /// Closing the window keeps the app running in the tray.
-    #[cfg(not(windows))]
-    pub fn closes_to_tray(&self) -> bool {
-        self.settings.close_to_tray && self.tray.available
-    }
-
     /// Tell the panel thread what to draw. Cheap enough to call every frame.
     pub fn sync_stats_panel(&self) {
         let config = panel_config(&self.settings, self.window_open);

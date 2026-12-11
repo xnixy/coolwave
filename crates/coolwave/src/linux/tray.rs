@@ -1,11 +1,11 @@
 //! System tray icon (StatusNotifierItem; on GNOME shown by the AppIndicator extension).
-//! Menu callbacks run on the tray's D-Bus thread and are forwarded to the GTK main loop.
+//! Menu callbacks run on the tray's D-Bus thread; `on_command` takes them from there.
 
 use coolwave_core::effects::Effect;
-use gtk::glib;
 use ksni::blocking::TrayMethods;
+use std::sync::Arc;
 
-/// Commands sent from the tray to the GTK main thread.
+/// What the tray's menu asks for.
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
     Show,
@@ -18,13 +18,12 @@ pub struct CoolTray {
     pub icons: Vec<ksni::Icon>,
     pub effect: Effect,
     pub lighting_on: bool,
-    pub on_command: fn(Command),
+    pub on_command: Arc<dyn Fn(Command) + Send + Sync>,
 }
 
 impl CoolTray {
     fn send(&self, cmd: Command) {
-        let f = self.on_command;
-        glib::MainContext::default().invoke(move || f(cmd));
+        (self.on_command)(cmd);
     }
 }
 

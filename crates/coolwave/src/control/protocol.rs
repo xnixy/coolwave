@@ -6,6 +6,8 @@
 //! pump image <absolute path>
 //! pump clear
 //! status
+//! show
+//! quit
 //! ```
 
 use coolwave_core::attention::Attention;
@@ -29,6 +31,10 @@ pub enum Command {
     PumpImage(PathBuf),
     PumpClear,
     Status,
+    /// Open the window, or bring it to the front. A second `coolwave` sends it.
+    Show,
+    /// End the app, handing the lights and screens back. The installer sends it before replacing it.
+    Quit,
 }
 
 impl Command {
@@ -75,6 +81,10 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
         "" => Err(ParseError::Empty),
         "status" if rest.trim().is_empty() => Ok(Command::Status),
         "status" => Err(ParseError::Usage("status")),
+        "show" if rest.trim().is_empty() => Ok(Command::Show),
+        "show" => Err(ParseError::Usage("show")),
+        "quit" if rest.trim().is_empty() => Ok(Command::Quit),
+        "quit" => Err(ParseError::Usage("quit")),
         "state" => parse_state(rest.trim()),
         "pump" => parse_pump(rest),
         other => Err(ParseError::Unknown(other.to_string())),

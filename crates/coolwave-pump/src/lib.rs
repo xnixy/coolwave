@@ -3,8 +3,7 @@
 //! run the same firmware. Merged from strix-lc-screen 0.4.0; its own tray,
 //! single-instance lock and autostart are replaced by Coolwave's.
 
-// The widget editor's rules; only the WinUI page edits layouts this way.
-#[cfg_attr(not(windows), allow(dead_code))]
+// The widget editor's rules, without a window.
 mod edit;
 /// Lines and pictures that cover the pump screen, for other programs.
 pub mod cover;
@@ -29,12 +28,12 @@ mod session;
 mod settings;
 mod stats;
 mod tray;
-#[cfg(not(windows))]
-mod ui;
+#[cfg(target_os = "linux")]
+mod view;
 #[cfg(windows)]
 mod winui;
 
-#[cfg(not(windows))]
-pub use ui::{page, PumpPage};
+#[cfg(target_os = "linux")]
+pub use view::{actions, page, Health, PumpCore, PumpTab, PumpUi, With};
 #[cfg(windows)]
 pub use winui::{PumpCore, PumpHandle, PumpInput, PumpPage};

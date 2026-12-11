@@ -1,12 +1,55 @@
-use adw::prelude::*;
-use coolwave_core::engine::{Engine, FanControl, FanPort};
-use coolwave_core::hwmon::{self, PwmChannel};
-use gtk::{gio, glib};
+//! The Cooling page: the EURUX fans (driven by Coolwave), the motherboard's fan headers (curves
+//! stored in the fan chip through the fan helper) and every temperature.
+
+use super::core::{Core, Shared, lock, run_fanctl};
+use coolwave_core::engine::FanControl;
+use coolwave_gpui::Palette;
+use coolwave_gpui::components::{
+    BtnKind, button, card, card_title, choices, hint, notice_banner, setting_row, stat_tile, wide_row,
+};
+use coolwave_gpui::controls::{DragGhost, select, slider};
+use coolwave_gpui::gpui::prelude::FluentBuilder;
+use coolwave_gpui::gpui::{
+    App, AppContext, Bounds, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    PathBuilder, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px,
+    relative,
+};
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+/// The AIO pump's header, which never runs below `PUMP_MIN_PCT`.
 const PUMP_HEADER: u32 = 7;
-const PUMP_MIN_PCT: f64 = 40.0;
+const PUMP_MIN_PCT: f32 = 40.0;
+/// A EURUX fan's slowest.
+const EURUX_MIN_PCT: f32 = 20.0;
+const DEFAULT_CURVE: [(f32, f32); 5] = [(30.0, 30.0), (45.0, 40.0), (60.0, 55.0), (75.0, 80.0), (85.0, 100.0)];
+
+/// Presets as (°C, %) for the 5 hardware curve points.
+const PRESETS: &[(&str, [(f32, f32); 5])] = &[
+    ("Silent", [(30.0, 20.0), (45.0, 25.0), (60.0, 40.0), (75.0, 65.0), (90.0, 100.0)]),
+    ("Balanced", [(30.0, 30.0), (45.0, 40.0), (60.0, 55.0), (75.0, 80.0), (85.0, 100.0)]),
+    ("Performance", [(30.0, 45.0), (45.0, 60.0), (60.0, 75.0), (70.0, 90.0), (80.0, 100.0)]),
+];
+
+/// What the page keeps between frames.
+#[derive(Default)]
+pub struct Ui {
+    /// Rows that are open: `p0` for a EURUX port, `h7` for a header.
+    open: BTreeSet<String>,
+    /// A header's curve as edited, before it is written to the chip.
+    drafts: HashMap<u32, Vec<(f32, f32)>>,
+    /// A header's chosen temperature source, before it is written.
+    sources: HashMap<u32, u32>,
+}
+
+fn pct(pwm: u8) -> f32 {
+    (f32::from(pwm) * 100.0 / 255.0).round()
+}
+
+fn to_pwm(pct: f32) -> u32 {
+    (pct.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u32
+}
 
 fn mode_name(m: u8) -> &'static str {
     match m {
@@ -20,412 +63,485 @@ fn mode_name(m: u8) -> &'static str {
     }
 }
 
-fn pct(pwm: u8) -> f64 {
-    (pwm as f64 * 100.0 / 255.0).round()
+pub fn page(core: &mut Core, shared: &Shared, ui: &Rc<RefCell<Ui>>, p: &Palette) -> Div {
+    if core.cooling.chip.is_none() && core.cooling.temps.is_empty() {
+        core.read_cooling();
+    }
+    let cpu = core.cooling.temps.iter().find(|t| t.chip == "k10temp").map(|t| t.celsius);
+    let hottest = core.cooling.temps.iter().map(|t| t.celsius).fold(None, |a: Option<f32>, c| Some(a.map_or(c, |a| a.max(c))));
+    let spinning = core.cooling.channels.iter().filter(|c| c.rpm.is_some_and(|r| r > 0)).count();
+    let status = core.engine.status();
+    let eurux_rpm: u32 = status.eurux_rpm.iter().map(|r| u32::from(*r)).max().unwrap_or(0);
+    let tiles = div()
+        .w_full()
+        .flex()
+        .gap(px(12.0))
+        .child(stat_tile("CPU", &cpu.map_or("—".into(), |c| format!("{c:.0} °C")), p))
+        .child(stat_tile("Hottest sensor", &hottest.map_or("—".into(), |c| format!("{c:.0} °C")), p))
+        .child(stat_tile("Header fans spinning", &spinning.to_string(), p))
+        .child(stat_tile("EURUX", &if eurux_rpm > 0 { format!("{eurux_rpm} RPM") } else { "—".into() }, p));
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(tiles)
+        .child(eurux_card(core, shared, ui, p))
+        .child(headers_card(core, shared, ui, p))
+        .child(temps_card(core, p))
 }
 
-fn to_pwm(pct: f64) -> u32 {
-    (pct.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u32
+/// A row that opens and closes what is under it.
+fn expander(key: String, title: String, subtitle: String, ui: &Rc<RefCell<Ui>>, p: &Palette) -> (bool, impl IntoElement) {
+    let open = ui.borrow().open.contains(&key);
+    let toggle = ui.clone();
+    let hover = p.hover_bg;
+    let row = div()
+        .id(SharedString::from(format!("row-{key}")))
+        .w_full()
+        .py(px(9.0))
+        .border_t_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(hover))
+        .on_click(move |_, w, _| {
+            let mut ui = toggle.borrow_mut();
+            if !ui.open.remove(&key) {
+                ui.open.insert(key.clone());
+            }
+            w.refresh();
+        })
+        .child(div().w(px(14.0)).text_size(px(10.0)).text_color(p.subtext).child(if open { "▼" } else { "▶" }))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(title))
+                .child(div().text_size(px(11.5)).text_color(p.subtext).child(subtitle)),
+        );
+    (open, row)
 }
 
-/// Presets as (°C, %) for the 5 hardware curve points.
-const PRESETS: &[(&str, [(f64, f64); 5])] = &[
-    ("Silent", [(30.0, 20.0), (45.0, 25.0), (60.0, 40.0), (75.0, 65.0), (90.0, 100.0)]),
-    ("Balanced", [(30.0, 30.0), (45.0, 40.0), (60.0, 55.0), (75.0, 80.0), (85.0, 100.0)]),
-    ("Performance", [(30.0, 45.0), (45.0, 60.0), (60.0, 75.0), (70.0, 90.0), (80.0, 100.0)]),
-];
-
-struct Editor {
-    channel: u32,
-    temps: Vec<gtk::SpinButton>,
-    pwms: Vec<gtk::SpinButton>,
-    graph: gtk::DrawingArea,
-    live: Rc<RefCell<(f32, f64)>>, // (source °C, current %)
-}
-
-impl Editor {
-    fn points(&self) -> Vec<(f64, f64)> {
-        self.temps.iter().zip(&self.pwms).map(|(t, p)| (t.value(), p.value())).collect()
-    }
-
-    fn set_points(&self, pts: &[(f64, f64)]) {
-        let floor = if self.channel == PUMP_HEADER { PUMP_MIN_PCT } else { 0.0 };
-        for ((t, p), (tv, pv)) in self.temps.iter().zip(&self.pwms).zip(pts) {
-            t.set_value(*tv);
-            p.set_value(pv.max(floor));
-        }
-        if let Some(last) = self.pwms.last() {
-            last.set_value(100.0);
-        }
-        self.graph.queue_draw();
-    }
-}
-
-fn draw_curve(cr: &gtk::cairo::Context, w: f64, h: f64, pts: &[(f64, f64)], live: (f32, f64)) {
-    let (l, r, t, b) = (36.0, 12.0, 10.0, 24.0);
-    let gw = (w - l - r).max(1.0);
-    let gh = (h - t - b).max(1.0);
-    let x = |c: f64| l + c.clamp(0.0, 100.0) / 100.0 * gw;
-    let y = |p: f64| t + gh - p.clamp(0.0, 100.0) / 100.0 * gh;
-
-    cr.set_source_rgba(0.5, 0.5, 0.5, 0.25);
-    cr.set_line_width(1.0);
-    for i in 0..=4 {
-        let v = i as f64 * 25.0;
-        cr.move_to(x(0.0), y(v));
-        cr.line_to(x(100.0), y(v));
-        cr.move_to(x(v), y(0.0));
-        cr.line_to(x(v), y(100.0));
-    }
-    let _ = cr.stroke();
-
-    cr.set_source_rgba(0.6, 0.6, 0.6, 0.9);
-    cr.set_font_size(10.0);
-    for i in 0..=4 {
-        let v = i as f64 * 25.0;
-        cr.move_to(2.0, y(v) + 3.0);
-        let _ = cr.show_text(&format!("{v:.0}%"));
-        cr.move_to(x(v) - 10.0, h - 6.0);
-        let _ = cr.show_text(&format!("{v:.0}°C"));
-    }
-
-    if let Some(first) = pts.first() {
-        cr.set_source_rgb(0.21, 0.52, 0.89);
-        cr.set_line_width(2.5);
-        cr.move_to(x(0.0), y(first.1));
-        for &(c, p) in pts {
-            cr.line_to(x(c), y(p));
-        }
-        cr.line_to(x(100.0), y(100.0));
-        let _ = cr.stroke();
-        for &(c, p) in pts {
-            cr.arc(x(c), y(p), 4.5, 0.0, std::f64::consts::TAU);
-            let _ = cr.fill();
-        }
-    }
-
-    // live operating point
-    cr.set_source_rgb(0.95, 0.45, 0.1);
-    cr.arc(x(live.0 as f64), y(live.1), 5.0, 0.0, std::f64::consts::TAU);
-    let _ = cr.fill();
-}
-
-fn run_fanctl(args: Vec<String>, toasts: adw::ToastOverlay, done_msg: String) {
-    if !hwmon::fanctl_installed() {
-        toasts.add_toast(adw::Toast::new("Fan helper not installed — run the Coolwave installer again (install.sh)"));
-        return;
-    }
-    let mut argv: Vec<&std::ffi::OsStr> = vec![std::ffi::OsStr::new("pkexec"), std::ffi::OsStr::new(hwmon::FANCTL)];
-    argv.extend(args.iter().map(std::ffi::OsStr::new));
-    match gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDERR_PIPE) {
-        Ok(proc_) => {
-            let p2 = proc_.clone();
-            proc_.communicate_utf8_async(None, gio::Cancellable::NONE, move |res| {
-                let proc_ = p2;
-                let msg = match res {
-                    Ok((_, err)) if proc_.is_successful() => {
-                        let _ = err;
-                        done_msg
-                    }
-                    Ok((_, err)) => format!("Failed: {}", err.map(|e| e.trim().to_string()).unwrap_or_default()),
-                    Err(e) => format!("Failed: {e}"),
-                };
-                toasts.add_toast(adw::Toast::new(&msg));
-            });
-        }
-        Err(e) => toasts.add_toast(adw::Toast::new(&format!("Failed to start helper: {e}"))),
-    }
-}
-
-fn header_row(chip: &std::path::Path, ch: &PwmChannel, toasts: &adw::ToastOverlay) -> (adw::ExpanderRow, Rc<Editor>) {
-    let title = if ch.index == PUMP_HEADER { format!("Header {} · AIO pump", ch.index) } else { format!("Header {}", ch.index) };
-    let row = adw::ExpanderRow::builder().title(title).build();
-
-    // graph
-    let graph = gtk::DrawingArea::builder().content_height(180).margin_start(12).margin_end(12).margin_top(8).build();
-    let floor = if ch.index == PUMP_HEADER { PUMP_MIN_PCT } else { 0.0 };
-    let mut temps = Vec::new();
-    let mut pwms = Vec::new();
-    let points_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    points_box.set_margin_start(12);
-    points_box.set_margin_end(12);
-    points_box.set_homogeneous(true);
-    for (i, p) in ch.curve.iter().enumerate() {
-        let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        col.append(&gtk::Label::builder().label(format!("Point {}", i + 1)).css_classes(["caption", "dim-label"]).build());
-        let t = gtk::SpinButton::with_range(0.0, 100.0, 1.0);
-        t.set_value(p.temp_c as f64);
-        let w = gtk::SpinButton::with_range(floor, 100.0, 1.0);
-        w.set_value(pct(p.pwm).max(floor));
-        if i + 1 == ch.curve.len() {
-            w.set_value(100.0);
-            w.set_sensitive(false);
-        }
-        col.append(&t);
-        col.append(&gtk::Label::builder().label("°C").css_classes(["caption"]).build());
-        col.append(&w);
-        col.append(&gtk::Label::builder().label("%").css_classes(["caption"]).build());
-        points_box.append(&col);
-        temps.push(t);
-        pwms.push(w);
-    }
-    let editor = Rc::new(Editor { channel: ch.index, temps, pwms, graph: graph.clone(), live: Rc::new(RefCell::new((0.0, pct(ch.pwm)))) });
-    {
-        let ed = editor.clone();
-        graph.set_draw_func(move |_, cr, w, h| draw_curve(cr, w as f64, h as f64, &ed.points(), *ed.live.borrow()));
-    }
-    for s in editor.temps.iter().chain(&editor.pwms) {
-        s.connect_value_changed(glib::clone!(#[weak] graph, move |_| graph.queue_draw()));
-    }
-
-    let graph_row = gtk::ListBoxRow::builder().activatable(false).child(&graph).build();
-    row.add_row(&graph_row);
-    let pts_row = gtk::ListBoxRow::builder().activatable(false).child(&points_box).build();
-    row.add_row(&pts_row);
-
-    // presets
-    let presets = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    for (name, pts) in PRESETS {
-        let b = gtk::Button::builder().label(*name).css_classes(["pill"]).build();
-        let ed = editor.clone();
-        let pts = pts.to_vec();
-        b.connect_clicked(move |_| ed.set_points(&pts));
-        presets.append(&b);
-    }
-    let presets_row = adw::ActionRow::builder().title("Presets").build();
-    presets_row.add_suffix(&presets);
-    row.add_row(&presets_row);
-
-    // temperature source
-    let sources = hwmon::chip_temps(chip);
-    let labels: Vec<String> = sources.iter().map(|(i, l, _)| format!("{l} (temp{i})")).collect();
-    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let src_row = adw::ComboRow::builder().title("Follows temperature").model(&gtk::StringList::new(&label_refs)).build();
-    if let Some(pos) = sources.iter().position(|(i, _, _)| Some(*i) == ch.temp_source) {
-        src_row.set_selected(pos as u32);
-    }
-    row.add_row(&src_row);
-
-    // actions
-    let apply = gtk::Button::builder().label("Apply curve").css_classes(["suggested-action"]).valign(gtk::Align::Center).build();
-    let full = gtk::Button::builder().label("Full speed").valign(gtk::Align::Center).build();
-    let actions = adw::ActionRow::builder().title("Write to fan controller").subtitle("Stored in the chip — keeps working without Coolwave until reboot").build();
-    actions.add_suffix(&full);
-    actions.add_suffix(&apply);
-    row.add_row(&actions);
-
-    let idx = ch.index;
-    apply.connect_clicked(glib::clone!(#[strong] editor, #[weak] toasts, #[strong] src_row, move |_| {
-        let mut args = vec!["curve".to_string(), idx.to_string()];
-        args.extend(editor.points().iter().map(|(t, p)| format!("{}:{}", t.round() as u32, to_pwm(*p))));
-        run_fanctl(args, toasts.clone(), format!("Header {idx}: curve applied"));
-        if let Some((src, _, _)) = sources.get(src_row.selected() as usize) {
-            run_fanctl(vec!["source".into(), idx.to_string(), src.to_string()], toasts, format!("Header {idx}: temperature source set"));
-        }
-    }));
-    full.connect_clicked(glib::clone!(#[weak] toasts, move |_| {
-        run_fanctl(vec!["full".into(), idx.to_string()], toasts, format!("Header {idx}: full speed"));
-    }));
-
-    (row, editor)
-}
-
-/// EURUX fan ports: software-controlled from Coolwave (no sensor on the controller).
-fn eurux_group(engine: &Rc<Engine>, layout: &[FanPort]) -> adw::PreferencesGroup {
-    let group = adw::PreferencesGroup::builder()
-        .title("ROG EURUX fans")
-        .description("Controlled by Coolwave (needs EURUX lighting enabled; keeps running in background mode)")
-        .build();
-    let sensors = hwmon::temperatures();
-    let sensor_labels: Vec<String> = sensors.iter().map(|t| format!("{} · {}", t.chip, t.label)).collect();
-    let sensor_refs: Vec<&str> = sensor_labels.iter().map(String::as_str).collect();
-    let cfg = engine.config();
-    let mut rpm_rows = Vec::new();
-
-    for port in layout {
+fn eurux_card(core: &Core, shared: &Shared, ui: &Rc<RefCell<Ui>>, p: &Palette) -> Div {
+    let cfg = core.engine.config();
+    let status = core.engine.status();
+    let sensors = &core.cooling.temps;
+    let sensor_names: Vec<String> = sensors.iter().map(|t| format!("{} · {}", t.chip, t.label)).collect();
+    let mut card = card(p).child(card_title(
+        "ROG EURUX fans",
+        "Controlled by Coolwave (needs EURUX lighting on; keeps running in the background)",
+        p,
+    ));
+    for port in &core.settings.fan_layout {
         let pidx = port.port;
-        let exp = adw::ExpanderRow::builder().title(format!("{} ({} fan{})", port.name, port.fans, if port.fans == 1 { "" } else { "s" })).build();
-        let mode = adw::ComboRow::builder().title("Mode").model(&gtk::StringList::new(&["Controller default", "Fixed speed", "Curve"])).build();
-        let (fixed_row, fixed) = {
-            let s = gtk::Scale::with_range(gtk::Orientation::Horizontal, 20.0, 100.0, 1.0);
-            s.set_hexpand(true);
-            s.set_width_request(240);
-            s.set_valign(gtk::Align::Center);
-            let r = adw::ActionRow::builder().title("Speed %").build();
-            r.add_suffix(&s);
-            (r, s)
-        };
-        let source = adw::ComboRow::builder().title("Follows temperature").model(&gtk::StringList::new(&sensor_refs)).build();
-        let pts_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        pts_box.set_homogeneous(true);
-        pts_box.set_margin_start(12);
-        pts_box.set_margin_end(12);
-        pts_box.set_margin_top(6);
-        pts_box.set_margin_bottom(6);
-        let default_pts = [(30.0, 30u8), (45.0, 40), (60.0, 55), (75.0, 80), (85.0, 100)];
-        let mut temps = Vec::new();
-        let mut pcts = Vec::new();
-        for (i, (t, p)) in default_pts.iter().enumerate() {
-            let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            col.append(&gtk::Label::builder().label(format!("Point {}", i + 1)).css_classes(["caption", "dim-label"]).build());
-            let ts = gtk::SpinButton::with_range(0.0, 100.0, 1.0);
-            ts.set_value(*t);
-            let ps = gtk::SpinButton::with_range(20.0, 100.0, 1.0);
-            ps.set_value(*p as f64);
-            col.append(&ts);
-            col.append(&gtk::Label::builder().label("°C").css_classes(["caption"]).build());
-            col.append(&ps);
-            col.append(&gtk::Label::builder().label("%").css_classes(["caption"]).build());
-            pts_box.append(&col);
-            temps.push(ts);
-            pcts.push(ps);
+        let rpm = status.eurux_rpm.get(pidx).copied().unwrap_or(0);
+        let duty = status.eurux_duty.get(pidx).copied().flatten().map(|d| format!(" · {d}%")).unwrap_or_default();
+        let subtitle =
+            if status.eurux.state.starts_with("Connected") { format!("{rpm} RPM{duty}") } else { status.eurux.state.clone() };
+        let (open, row) = expander(
+            format!("p{pidx}"),
+            format!("{} ({} fan{})", port.name, port.fans, if port.fans == 1 { "" } else { "s" }),
+            subtitle,
+            ui,
+            p,
+        );
+        card = card.child(row);
+        if !open {
+            continue;
         }
-        let pts_row = gtk::ListBoxRow::builder().activatable(false).child(&pts_box).build();
-
-        // restore saved state
-        match cfg.eurux_fans.get(pidx) {
-            Some(FanControl::Fixed { percent }) => {
-                mode.set_selected(1);
-                fixed.set_value(*percent as f64);
-            }
-            Some(FanControl::Curve { chip, label, points }) => {
-                mode.set_selected(2);
-                if let Some(i) = sensors.iter().position(|t| &t.chip == chip && &t.label == label) {
-                    source.set_selected(i as u32);
-                }
-                for ((ts, ps), (t, p)) in temps.iter().zip(&pcts).zip(points) {
-                    ts.set_value(*t as f64);
-                    ps.set_value(*p as f64);
-                }
-            }
-            _ => fixed.set_value(60.0),
-        }
-        let has_curve = cfg.eurux_fans.get(pidx).is_some_and(|f| matches!(f, FanControl::Curve { .. }));
-        if let Some(i) = sensors.iter().position(|t| t.chip == "k10temp").filter(|_| !has_curve) {
-            source.set_selected(i as u32);
-        }
-
-        let sensors_c = sensors.clone();
-        let push = Rc::new(glib::clone!(#[strong] engine, #[strong] mode, #[strong] fixed, #[strong] source, #[strong] fixed_row, #[strong] pts_row, move || {
-            let sel = mode.selected();
-            fixed_row.set_visible(sel == 1);
-            source.set_visible(sel == 2);
-            pts_row.set_visible(sel == 2);
-            let fc = match sel {
-                1 => FanControl::Fixed { percent: fixed.value() as u8 },
-                2 => {
-                    let mut pts: Vec<(f32, u8)> = temps.iter().zip(&pcts).map(|(t, p)| (t.value() as f32, p.value() as u8)).collect();
-                    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    let t = sensors_c.get(source.selected() as usize);
-                    FanControl::Curve {
-                        chip: t.map(|t| t.chip.clone()).unwrap_or_default(),
-                        label: t.map(|t| t.label.clone()).unwrap_or_default(),
-                        points: pts,
+        let control = cfg.eurux_fans.get(pidx).cloned().unwrap_or_default();
+        let set = {
+            let s = shared.clone();
+            Rc::new(move |fc: FanControl| {
+                lock(&s).engine.update(|c| {
+                    if c.eurux_fans.len() <= pidx {
+                        c.eurux_fans.resize(pidx + 1, FanControl::Default);
                     }
-                }
-                _ => FanControl::Default,
-            };
-            engine.update(|c| {
-                if c.eurux_fans.len() <= pidx {
-                    c.eurux_fans.resize(pidx + 1, FanControl::Default);
-                }
-                c.eurux_fans[pidx] = fc;
-            });
-        }));
-        mode.connect_selected_notify(glib::clone!(#[strong] push, move |_| push()));
-        fixed.connect_value_changed(glib::clone!(#[strong] push, move |_| push()));
-        source.connect_selected_notify(glib::clone!(#[strong] push, move |_| push()));
-        let mut c = pts_box.first_child();
-        while let Some(col) = c {
-            let mut w = col.first_child();
-            while let Some(child) = w {
-                if let Ok(spin) = child.clone().downcast::<gtk::SpinButton>() {
-                    spin.connect_value_changed(glib::clone!(#[strong] push, move |_| push()));
-                }
-                w = child.next_sibling();
+                    c.eurux_fans[pidx] = fc;
+                });
+            })
+        };
+        let mode = match control {
+            FanControl::Default => 0u8,
+            FanControl::Fixed { .. } => 1,
+            FanControl::Curve { .. } => 2,
+        };
+        let k10 = sensors.iter().find(|t| t.chip == "k10temp").or(sensors.first()).map(|t| (t.chip.clone(), t.label.clone()));
+        let set_mode = set.clone();
+        let mode_pick = choices(
+            &format!("eurux-mode-{pidx}"),
+            &[(0u8, "Controller default"), (1, "Fixed speed"), (2, "Curve")],
+            Some(mode),
+            true,
+            p,
+            move |m, w, _| {
+                set_mode(match m {
+                    1 => FanControl::Fixed { percent: 60 },
+                    2 => {
+                        let (chip, label) = k10.clone().unwrap_or_default();
+                        FanControl::Curve { chip, label, points: DEFAULT_CURVE.iter().map(|(t, p)| (*t, *p as u8)).collect() }
+                    }
+                    _ => FanControl::Default,
+                });
+                w.refresh();
+            },
+        );
+        let mut body = div().pl(px(26.0)).flex().flex_col().child(setting_row("Mode", "", mode_pick, p));
+        match control {
+            FanControl::Fixed { percent } => {
+                let set = set.clone();
+                body = body.child(wide_row(
+                    "Speed",
+                    "",
+                    slider(&format!("eurux-fixed-{pidx}"), f32::from(percent), EURUX_MIN_PCT, 100.0, 1.0, format!("{percent}%"), p, move |v, _, _| {
+                        set(FanControl::Fixed { percent: v as u8 });
+                    }),
+                    p,
+                ));
             }
-            c = col.next_sibling();
+            FanControl::Curve { chip, label, points } => {
+                let picked = sensors.iter().position(|t| t.chip == chip && t.label == label).unwrap_or(0);
+                let live_temp = sensors.get(picked).map(|t| t.celsius);
+                let (set_src, src_points, src_list) = (set.clone(), points.clone(), sensors.clone());
+                let source = select(&format!("eurux-src-{pidx}"), &sensor_names, picked, p, move |i, w, _| {
+                    if let Some(t) = src_list.get(i) {
+                        set_src(FanControl::Curve { chip: t.chip.clone(), label: t.label.clone(), points: src_points.clone() });
+                    }
+                    w.refresh();
+                });
+                body = body.child(setting_row("Follows temperature", "", source, p));
+                let shown: Vec<(f32, f32)> = points.iter().map(|(t, p)| (*t, f32::from(*p))).collect();
+                let live = live_temp.map(|t| (t, curve_at(&shown, t)));
+                let (set_curve, chip2, label2) = (set.clone(), chip.clone(), label.clone());
+                let edit = Rc::new(move |pts: Vec<(f32, f32)>| {
+                    set_curve(FanControl::Curve {
+                        chip: chip2.clone(),
+                        label: label2.clone(),
+                        points: pts.iter().map(|(t, p)| (*t, p.round() as u8)).collect(),
+                    });
+                });
+                body = body.child(div().py(px(8.0)).child(curve_graph(
+                    &format!("eurux-curve-{pidx}"),
+                    &shown,
+                    live,
+                    EURUX_MIN_PCT,
+                    false,
+                    p,
+                    edit,
+                )));
+            }
+            FanControl::Default => {}
         }
-        // visibility only; don't overwrite saved config on startup
-        fixed_row.set_visible(mode.selected() == 1);
-        source.set_visible(mode.selected() == 2);
-        pts_row.set_visible(mode.selected() == 2);
-
-        exp.add_row(&mode);
-        exp.add_row(&fixed_row);
-        exp.add_row(&source);
-        exp.add_row(&pts_row);
-        group.add(&exp);
-        rpm_rows.push((pidx, exp));
+        card = card.child(body);
     }
-
-    glib::timeout_add_seconds_local(1, glib::clone!(#[strong] engine, move || {
-        let st = engine.status();
-        for (pidx, row) in &rpm_rows {
-            let rpm = st.eurux_rpm.get(*pidx).copied().unwrap_or(0);
-            let duty = st.eurux_duty.get(*pidx).copied().flatten().map(|d| format!(" · {d}%")).unwrap_or_default();
-            row.set_subtitle(&if st.eurux.state.starts_with("Connected") { format!("{rpm} RPM{duty}") } else { st.eurux.state.clone() });
-        }
-        glib::ControlFlow::Continue
-    }));
-    group
+    card
 }
 
-pub fn build(toasts: &adw::ToastOverlay, engine: &Rc<Engine>, layout: &[FanPort]) -> gtk::Widget {
-    let page = adw::PreferencesPage::new();
-    page.add(&eurux_group(engine, layout));
-    let fans_group = adw::PreferencesGroup::builder().title("Motherboard fan headers").build();
-    let temps_group = adw::PreferencesGroup::builder().title("Temperatures").build();
-    page.add(&fans_group);
-    page.add(&temps_group);
-
-    let Some(chip) = hwmon::find_fan_chip() else {
-        fans_group.set_description(Some("Fan controller driver not loaded (modprobe nct6775)"));
-        return page.upcast();
-    };
-    if !hwmon::fanctl_installed() {
-        fans_group.set_description(Some("Read-only until the fan helper is installed (run install.sh)"));
+/// The duty a curve gives at `temp`, as the chip works it out: flat before the first point, a line
+/// between points, 100% after the last.
+fn curve_at(points: &[(f32, f32)], temp: f32) -> f32 {
+    let Some(first) = points.first() else { return 0.0 };
+    if temp <= first.0 {
+        return first.1;
     }
-
-    let rows: Vec<(u32, adw::ExpanderRow, Rc<Editor>)> = hwmon::pwm_channels(&chip)
-        .into_iter()
-        .filter(|ch| !ch.curve.is_empty())
-        .map(|ch| {
-            let (row, ed) = header_row(&chip, &ch, toasts);
-            fans_group.add(&row);
-            (ch.index, row, ed)
-        })
-        .collect();
-
-    let temp_rows: Vec<adw::ActionRow> = hwmon::temperatures()
-        .into_iter()
-        .map(|t| {
-            let row = adw::ActionRow::builder().title(format!("{} · {}", t.chip, t.label)).build();
-            temps_group.add(&row);
-            row
-        })
-        .collect();
-
-    let refresh = move || {
-        let temps = hwmon::chip_temps(&chip);
-        for ch in hwmon::pwm_channels(&chip) {
-            if let Some((_, row, ed)) = rows.iter().find(|(i, _, _)| *i == ch.index) {
-                let rpm = ch.rpm.filter(|r| *r > 0).map(|r| format!("{r} RPM")).unwrap_or_else(|| "not connected".into());
-                row.set_subtitle(&format!("{rpm} · {:.0}% · {}", pct(ch.pwm), mode_name(ch.mode)));
-                let src_temp = temps.iter().find(|(i, _, _)| Some(*i) == ch.temp_source).map(|t| t.2).unwrap_or(0.0);
-                *ed.live.borrow_mut() = (src_temp, pct(ch.pwm));
-                ed.graph.queue_draw();
-            }
+    for pair in points.windows(2) {
+        let ((t0, p0), (t1, p1)) = (pair[0], pair[1]);
+        if temp <= t1 {
+            return if t1 > t0 { p0 + (p1 - p0) * (temp - t0) / (t1 - t0) } else { p1 };
         }
-        for (row, t) in temp_rows.iter().zip(hwmon::temperatures()) {
-            row.set_subtitle(&format!("{:.1} °C", t.celsius));
-        }
+    }
+    100.0
+}
+
+fn headers_card(core: &Core, shared: &Shared, ui: &Rc<RefCell<Ui>>, p: &Palette) -> Div {
+    let mut card = card(p).child(card_title("Motherboard fan headers", "Curves stored in the fan chip", p));
+    let Some(chip) = core.cooling.chip.clone() else {
+        return card.child(notice_banner("Fan controller driver not loaded (modprobe nct6775)", false, p));
     };
-    refresh();
-    glib::timeout_add_seconds_local(2, move || {
-        refresh();
-        glib::ControlFlow::Continue
+    if !core.cooling.fanctl {
+        card = card.child(notice_banner("Read-only until the fan helper is installed (run install.sh)", false, p));
+    }
+    let _ = chip;
+    let temps = &core.cooling.chip_temps;
+    let source_names: Vec<String> = temps.iter().map(|(i, l, _)| format!("{l} (temp{i})")).collect();
+    for ch in core.cooling.channels.iter().filter(|ch| !ch.curve.is_empty()) {
+        let idx = ch.index;
+        let rpm = ch.rpm.filter(|r| *r > 0).map(|r| format!("{r} RPM")).unwrap_or_else(|| "not connected".into());
+        let title = if idx == PUMP_HEADER { format!("Header {idx} · AIO pump") } else { format!("Header {idx}") };
+        let (open, row) =
+            expander(format!("h{idx}"), title, format!("{rpm} · {:.0}% · {}", pct(ch.pwm), mode_name(ch.mode)), ui, p);
+        card = card.child(row);
+        if !open {
+            continue;
+        }
+        let floor = if idx == PUMP_HEADER { PUMP_MIN_PCT } else { 0.0 };
+        let saved: Vec<(f32, f32)> = ch.curve.iter().map(|c| (c.temp_c, pct(c.pwm).max(floor))).collect();
+        let draft = ui.borrow().drafts.get(&idx).cloned().unwrap_or_else(|| {
+            let mut d = saved.clone();
+            if let Some(last) = d.last_mut() {
+                last.1 = 100.0;
+            }
+            d
+        });
+        let source = ui.borrow().sources.get(&idx).copied().or(ch.temp_source);
+        let picked = temps.iter().position(|(i, _, _)| Some(*i) == source).unwrap_or(0);
+        let live_temp = temps.iter().find(|(i, _, _)| Some(*i) == ch.temp_source).map_or(0.0, |t| t.2);
+
+        let edit_ui = ui.clone();
+        let edit = Rc::new(move |pts: Vec<(f32, f32)>| {
+            edit_ui.borrow_mut().drafts.insert(idx, pts);
+        });
+        let graph_id = format!("header-{idx}");
+        let graph = curve_graph(&graph_id, &draft, Some((live_temp, pct(ch.pwm))), floor, true, p, edit);
+
+        let mut presets = div().flex().items_center().gap(px(6.0));
+        for (name, pts) in PRESETS {
+            let preset_ui = ui.clone();
+            let pts: Vec<(f32, f32)> = pts.iter().map(|(t, v)| (*t, v.max(floor))).collect();
+            presets = presets.child(button(
+                SharedString::from(format!("preset-{idx}-{name}")),
+                name,
+                BtnKind::Secondary,
+                true,
+                p,
+                move |w, _| {
+                    preset_ui.borrow_mut().drafts.insert(idx, pts.clone());
+                    w.refresh();
+                },
+            ));
+        }
+        let src_ui = ui.clone();
+        let src_list: Vec<u32> = temps.iter().map(|(i, _, _)| *i).collect();
+        let source_pick = select(&format!("header-src-{idx}"), &source_names, picked, p, move |i, w, _| {
+            if let Some(src) = src_list.get(i) {
+                src_ui.borrow_mut().sources.insert(idx, *src);
+            }
+            w.refresh();
+        });
+        let (s, apply_points, apply_src) = (shared.clone(), draft.clone(), temps.get(picked).map(|t| t.0));
+        let apply = button(SharedString::from(format!("apply-{idx}")), "Apply curve", BtnKind::Primary, core.cooling.fanctl, p, move |_, _| {
+            let mut args = vec!["curve".to_string(), idx.to_string()];
+            args.extend(apply_points.iter().map(|(t, p)| format!("{}:{}", t.round() as u32, to_pwm(*p))));
+            run_fanctl(&s, args, format!("Header {idx}: curve applied"));
+            if let Some(src) = apply_src {
+                run_fanctl(&s, vec!["source".into(), idx.to_string(), src.to_string()], format!("Header {idx}: temperature source set"));
+            }
+        });
+        let s = shared.clone();
+        let full = button(SharedString::from(format!("full-{idx}")), "Full speed", BtnKind::Secondary, core.cooling.fanctl, p, move |_, _| {
+            run_fanctl(&s, vec!["full".into(), idx.to_string()], format!("Header {idx}: full speed"));
+        });
+        let reset_ui = ui.clone();
+        let changed = draft != saved;
+        let reset = button(SharedString::from(format!("reset-{idx}")), "Undo changes", BtnKind::Ghost, changed, p, move |w, _| {
+            reset_ui.borrow_mut().drafts.remove(&idx);
+            w.refresh();
+        });
+        card = card.child(
+            div()
+                .pl(px(26.0))
+                .flex()
+                .flex_col()
+                .child(div().py(px(8.0)).child(graph))
+                .child(setting_row("Presets", "", presets, p))
+                .child(setting_row("Follows temperature", "", source_pick, p))
+                .child(setting_row(
+                    "Write to fan controller",
+                    "Stored in the chip — keeps working without Coolwave until reboot",
+                    div().flex().items_center().gap(px(8.0)).child(reset).child(full).child(apply),
+                    p,
+                )),
+        );
+    }
+    card
+}
+
+fn temps_card(core: &Core, p: &Palette) -> Div {
+    let card = card(p).child(card_title("Temperatures", "Every sensor the system reports", p));
+    if core.cooling.temps.is_empty() {
+        return card.child(hint("No temperature sensors found.", p));
+    }
+    let mut grid = div().w_full().flex().flex_wrap().gap(px(8.0));
+    for t in &core.cooling.temps {
+        let color = if t.celsius >= 85.0 {
+            p.red
+        } else if t.celsius >= 70.0 {
+            p.amber
+        } else {
+            p.text
+        };
+        grid = grid.child(
+            div()
+                .w(px(200.0))
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(9.0))
+                .bg(p.surface0)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(div().truncate().text_size(px(11.0)).text_color(p.muted).child(format!("{} · {}", t.chip, t.label)))
+                .child(div().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(color).child(format!("{:.1} °C", t.celsius))),
+        );
+    }
+    card.child(grid)
+}
+
+/// What a curve point's drag carries: whose graph and which point.
+#[derive(Clone)]
+struct PointDrag(SharedString, usize);
+
+/// A fan curve on a 0–100 °C by 0–100% grid, its points dragged to change it. `live` is where the
+/// fan is now. `last_full` keeps the last point at 100% (the chip's rule); `floor` is the lowest duty.
+fn curve_graph(
+    id: &str,
+    points: &[(f32, f32)],
+    live: Option<(f32, f32)>,
+    floor: f32,
+    last_full: bool,
+    p: &Palette,
+    on_edit: Rc<dyn Fn(Vec<(f32, f32)>)>,
+) -> impl IntoElement {
+    const LEFT: f32 = 40.0;
+    const BOTTOM: f32 = 24.0;
+    const TOP: f32 = 10.0;
+    const RIGHT: f32 = 14.0;
+    let id = SharedString::from(id.to_owned());
+    let pts = points.to_vec();
+    let (grid_color, line, accent, live_color) = (p.border, p.accent, p.accent, p.amber);
+    let drawn = pts.clone();
+    let plot = canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+            let (x0, y0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let x = |c: f32| x0 + c.clamp(0.0, 100.0) / 100.0 * w;
+            let y = |v: f32| y0 + h - v.clamp(0.0, 100.0) / 100.0 * h;
+            for i in 0..=4 {
+                let v = i as f32 * 25.0;
+                window.paint_quad(fill(Bounds::new(point(px(x0), px(y(v))), gpui_size(w, 1.0)), grid_color));
+                window.paint_quad(fill(Bounds::new(point(px(x(v)), px(y0)), gpui_size(1.0, h)), grid_color));
+            }
+            if let Some(first) = drawn.first() {
+                let mut path = PathBuilder::stroke(px(2.5));
+                path.move_to(point(px(x(0.0)), px(y(first.1))));
+                for &(c, v) in &drawn {
+                    path.line_to(point(px(x(c)), px(y(v))));
+                }
+                path.line_to(point(px(x(100.0)), px(y(100.0))));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, line);
+                }
+            }
+            if let Some((c, v)) = live {
+                let r = 5.0;
+                window.paint_quad(
+                    fill(Bounds::new(point(px(x(c) - r), px(y(v) - r)), gpui_size(2.0 * r, 2.0 * r)), live_color)
+                        .corner_radii(px(r)),
+                );
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+
+    let count = pts.len();
+    let mut area = div()
+        .id(id.clone())
+        .absolute()
+        .top(px(TOP))
+        .left(px(LEFT))
+        .right(px(RIGHT))
+        .bottom(px(BOTTOM))
+        .child(plot);
+    for (index, &(c, v)) in pts.iter().enumerate() {
+        let fixed = last_full && index + 1 == count;
+        area = area.child(
+            div().absolute().left(relative(c / 100.0)).top(relative(1.0 - v / 100.0)).w(px(0.0)).h(px(0.0)).child(
+                div()
+                    .id(SharedString::from(format!("{id}-pt-{index}")))
+                    .absolute()
+                    .left(px(-7.0))
+                    .top(px(-7.0))
+                    .size(px(14.0))
+                    .rounded_full()
+                    .bg(accent)
+                    .border_2()
+                    .border_color(p.card_bg)
+                    .cursor(CursorStyle::PointingHand)
+                    .on_drag(PointDrag(id.clone(), index), |_, _, _, cx: &mut App| cx.new(|_| DragGhost))
+                    .when(fixed, |d| d.opacity(0.8)),
+            ),
+        );
+    }
+    let drag_id = id.clone();
+    let edit = on_edit.clone();
+    area = area.on_drag_move::<PointDrag>(move |event, window, cx| {
+        let PointDrag(owner, index) = event.drag(cx).clone();
+        if owner != drag_id {
+            return;
+        }
+        let b = event.bounds;
+        let fx = (f32::from(event.event.position.x - b.origin.x) / f32::from(b.size.width).max(1.0)).clamp(0.0, 1.0);
+        let fy = (f32::from(event.event.position.y - b.origin.y) / f32::from(b.size.height).max(1.0)).clamp(0.0, 1.0);
+        let mut next = pts.clone();
+        // A point stays between its neighbours, one degree apart.
+        let low = if index == 0 { 0.0 } else { next[index - 1].0 + 1.0 };
+        let high = if index + 1 == next.len() { 100.0 } else { next[index + 1].0 - 1.0 };
+        let temp = (fx * 100.0).round().clamp(low, high.max(low));
+        let mut duty = ((1.0 - fy) * 100.0).round().clamp(floor, 100.0);
+        if last_full && index + 1 == next.len() {
+            duty = 100.0;
+        }
+        next[index] = (temp, duty);
+        edit(next);
+        window.refresh();
     });
 
-    page.upcast()
+    // Axis words around the plot.
+    let mut graph = div().relative().w_full().h(px(210.0)).rounded(px(9.0)).bg(p.well_bg).border_1().border_color(p.border);
+    for i in 0..=4 {
+        let v = i as f32 * 25.0;
+        graph = graph.child(
+            div()
+                .absolute()
+                .left(px(4.0))
+                .top(px(TOP - 7.0 + (1.0 - v / 100.0) * (210.0 - TOP - BOTTOM)))
+                .text_size(px(10.0))
+                .text_color(p.muted)
+                .child(format!("{v:.0}%")),
+        );
+    }
+    let mut labels = div().absolute().left(px(LEFT)).right(px(RIGHT)).bottom(px(4.0)).h(px(14.0));
+    for i in 0..=4 {
+        let v = i as f32 * 25.0;
+        labels = labels.child(
+            div().absolute().left(relative(v / 100.0)).child(
+                div().absolute().left(px(-12.0)).text_size(px(10.0)).text_color(p.muted).child(format!("{v:.0}°C")),
+            ),
+        );
+    }
+    let readout = div()
+        .absolute()
+        .top(px(8.0))
+        .right(px(16.0))
+        .flex()
+        .gap(px(10.0))
+        .text_size(px(10.5))
+        .text_color(p.subtext)
+        .children(points.iter().map(|(t, v)| div().child(format!("{t:.0}° {v:.0}%"))));
+    graph.child(area).child(labels).child(readout)
+}
+
+fn gpui_size(w: f32, h: f32) -> coolwave_gpui::gpui::Size<Pixels> {
+    coolwave_gpui::gpui::size(px(w), px(h))
 }

@@ -13,7 +13,9 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-if have gdbus; then
+if [ -x "$BIN_DIR/coolwave" ] && "$BIN_DIR/coolwave" ctl quit >/dev/null 2>&1; then
+    sleep 1
+elif have gdbus; then
     gdbus call --session --dest "$APP_ID" --object-path /io/github/xnixy/Coolwave \
         --method org.gtk.Actions.Activate quit '[]' '{}' >/dev/null 2>&1 && sleep 1 || true
 fi

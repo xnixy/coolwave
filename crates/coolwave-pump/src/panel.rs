@@ -7,9 +7,9 @@ use crate::layout::{Backdrop, Background, Layout, Size, Style, Widget};
 use crate::model::Model;
 use crate::stats::{self, Metric, Readings, Sampler};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
-use image::{Rgb, RgbImage, Rgba, RgbaImage};
+use image::{RgbImage, Rgba, RgbaImage};
 use coolwave_core::engine::{live_effect, EffectFrame};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,11 +49,11 @@ pub fn overlay(readings: &Readings, widgets: &[Widget], size: Size) -> RgbaImage
     canvas
 }
 
-/// A full-screen dashboard: the background with the widgets on it.
-pub fn dashboard(readings: &Readings, layout: &Layout, background: &RgbaImage) -> RgbImage {
+/// A full-screen dashboard: the background with the widgets on it (opaque).
+pub fn dashboard(readings: &Readings, layout: &Layout, background: &RgbaImage) -> RgbaImage {
     let mut canvas = background.clone();
     draw_widgets(&mut canvas, readings, &layout.widgets);
-    flatten(&canvas)
+    canvas
 }
 
 /// Later widgets are drawn over earlier ones.
@@ -881,19 +881,39 @@ fn backdrop_from(mask: &[f32], color: [u8; 3], size: Size) -> RgbaImage {
     image
 }
 
-/// How often the dashboard is redrawn while it plays a moving lighting effect.
+/// How often the dashboard is redrawn while it plays a moving lighting effect at speed 1 or faster.
 pub const EFFECT_FRAME: Duration = Duration::from_millis(100);
-/// A full-screen dashboard on the lighting effect.
-fn dashboard_on_effect(readings: &Readings, layout: &Layout, effect: &EffectFrame) -> RgbImage {
+
+/// How often a dashboard playing `params`' effect is redrawn: every `EFFECT_FRAME` at speed 1 and
+/// faster; a slower effect less often, so that a frame moves it no further than one at speed 1
+/// does, down to every other `EFFECT_FRAME` at half speed and below. Each frame is drawn and sent
+/// to the screen, so a slow effect costs half as much. Strobe keeps the full rate: its flashes
+/// are short enough to fall between frames.
+pub fn effect_frame(params: &coolwave_core::effects::Params) -> Duration {
+    if params.effect == coolwave_core::effects::Effect::Strobe {
+        return EFFECT_FRAME;
+    }
+    EFFECT_FRAME.div_f32(params.speed.clamp(0.5, 1.0))
+}
+/// A full-screen dashboard on the lighting effect (opaque), as `draw_screen` makes it.
+#[cfg(test)]
+fn dashboard_on_effect(readings: &Readings, layout: &Layout, effect: &EffectFrame) -> RgbaImage {
     let mut canvas = crate::scene::render(effect, layout.size);
+    compose_onto(&mut canvas, &effect_widgets(readings, layout));
+    canvas
+}
+
+/// The widgets of a dashboard on the lighting effect, on a transparent layer. The effect moves
+/// every frame but the readings once a second, so the layer is drawn once a sample and laid over
+/// each frame of the effect.
+fn effect_widgets(readings: &Readings, layout: &Layout) -> RgbaImage {
     // Every gauge, bar and tile gets its dark backdrop, so it stays readable on bright colors.
     // Plain text keeps the effect behind it: its shadow is enough, and a slab would hide most of the screen.
     let mut widgets = layout.widgets.clone();
     for widget in &mut widgets {
         widget.backdrop |= widget.style != Style::Text;
     }
-    draw_widgets(&mut canvas, readings, &widgets);
-    flatten(&canvas)
+    overlay(readings, &widgets, layout.size)
 }
 
 fn falloff(dx: f32, dy: f32, reach: f32, power: f32) -> f32 {
@@ -1052,11 +1072,20 @@ fn blend(canvas: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage: f32)
     pixel[3] = (out * 255.0).round() as u8;
 }
 
-fn flatten(canvas: &RgbaImage) -> RgbImage {
-    RgbImage::from_fn(canvas.width(), canvas.height(), |x, y| {
-        let pixel = canvas.get_pixel(x, y);
-        Rgb([pixel[0], pixel[1], pixel[2]])
-    })
+/// Lay `overlay` over an opaque canvas.
+fn compose_onto(canvas: &mut RgbaImage, overlay: &RgbaImage) {
+    for (pixel, top) in canvas.pixels_mut().zip(overlay.pixels()) {
+        let alpha = u32::from(top[3]);
+        if alpha == 0 {
+            continue;
+        }
+        for channel in 0..3 {
+            let mixed =
+                (u32::from(top[channel]) * alpha + u32::from(pixel[channel]) * (255 - alpha) + 127)
+                    / 255;
+            pixel[channel] = mixed as u8;
+        }
+    }
 }
 
 /// Lay `overlay` over a decoded picture.
@@ -1078,12 +1107,21 @@ pub fn compose(picture: &mut RgbImage, overlay: &RgbaImage) {
 /// A frame for the screens: a baseline JPEG with 4:2:0 colour, like the ones ffmpeg makes for
 /// photos and clips. The case screen stays black on full-colour (4:4:4) JPEGs.
 pub fn encode(picture: &RgbImage) -> Option<Vec<u8>> {
-    let width = u16::try_from(picture.width()).ok()?;
-    let height = u16::try_from(picture.height()).ok()?;
+    encode_raw(picture.as_raw(), picture.width(), picture.height(), jpeg_encoder::ColorType::Rgb)
+}
+
+/// [`encode`] for an opaque canvas, read as it is: its alpha is ignored, with no copy to RGB.
+pub fn encode_rgba(picture: &RgbaImage) -> Option<Vec<u8>> {
+    encode_raw(picture.as_raw(), picture.width(), picture.height(), jpeg_encoder::ColorType::Rgba)
+}
+
+fn encode_raw(pixels: &[u8], width: u32, height: u32, color: jpeg_encoder::ColorType) -> Option<Vec<u8>> {
+    let width = u16::try_from(width).ok()?;
+    let height = u16::try_from(height).ok()?;
     let mut out = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, 90);
     encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
-    encoder.encode(picture.as_raw(), width, height, jpeg_encoder::ColorType::Rgb).ok()?;
+    encoder.encode(pixels, width, height, color).ok()?;
     number_components_from_one(&mut out);
     Some(out)
 }
@@ -1155,8 +1193,9 @@ pub struct Shared {
     config: Mutex<Config>,
     rendered: Mutex<Rendered>,
     readings: Mutex<Option<Readings>>,
-    /// The dashboard plays a moving lighting effect, so it is redrawn every `EFFECT_FRAME`.
-    animated: AtomicBool,
+    /// While the dashboard plays a moving lighting effect, how often it is redrawn
+    /// (`effect_frame`), in milliseconds; 0 while it doesn't.
+    effect_ms: AtomicU64,
 }
 
 impl Shared {
@@ -1166,7 +1205,7 @@ impl Shared {
             config: Mutex::default(),
             rendered: Mutex::default(),
             readings: Mutex::default(),
-            animated: AtomicBool::new(false),
+            effect_ms: AtomicU64::new(0),
         }
     }
 
@@ -1205,7 +1244,8 @@ impl Shared {
 
     /// How long the screen should hold a dashboard frame, when that is shorter than usual.
     pub fn dashboard_frame(&self) -> Option<Duration> {
-        self.animated.load(Ordering::Relaxed).then_some(EFFECT_FRAME)
+        let ms = self.effect_ms.load(Ordering::Relaxed);
+        (ms > 0).then(|| Duration::from_millis(ms))
     }
 
     pub fn readings(&self) -> Option<Readings> {
@@ -1235,10 +1275,12 @@ struct Cache {
     version: u64,
     glow: Option<(Backdrop, Vec<f32>)>,
     background: Option<(Background, RgbaImage)>,
+    /// The widgets over the lighting effect, drawn for the latest sample and these widgets.
+    effect_widgets: Option<(Vec<Widget>, Size, RgbaImage)>,
 }
 
 /// Sample and draw once a second while any screen needs it. A dashboard that
-/// plays a moving lighting effect is drawn every `EFFECT_FRAME` instead, from
+/// plays a moving lighting effect is drawn every `effect_frame` instead, from
 /// the same readings until the next sample. Every screen draws from the same
 /// sample, so the sensors are read once however many screens there are.
 fn panel_loop() {
@@ -1257,6 +1299,7 @@ fn panel_loop() {
             .flatten()
             .and_then(|view| view.frame());
         let animated = effect.as_ref().is_some_and(|frame| crate::scene::moves(frame.params().effect));
+        let every = effect.as_ref().map_or(EFFECT_FRAME, |frame| effect_frame(frame.params()));
         let mut any_animated = false;
         if configs.iter().any(|config| config.drawing() || config.window_open) {
             // A little early counts as due, so sleeping a whole interval never skips a sample.
@@ -1271,7 +1314,8 @@ fn panel_loop() {
                 let follows = config.dashboard.as_ref().is_some_and(|layout| layout.background.follow_effect);
                 let screen_effect = effect.as_ref().filter(|_| follows);
                 let screen_animated = animated && follows;
-                screen.animated.store(screen_animated, Ordering::Relaxed);
+                let ms = if screen_animated { every.as_millis() as u64 } else { 0 };
+                screen.effect_ms.store(ms, Ordering::Relaxed);
                 any_animated |= screen_animated;
                 if !(config.drawing() || config.window_open) {
                     continue;
@@ -1288,11 +1332,11 @@ fn panel_loop() {
             }
         } else {
             for screen in &screens {
-                screen.animated.store(false, Ordering::Relaxed);
+                screen.effect_ms.store(0, Ordering::Relaxed);
             }
         }
         if any_animated {
-            thread::sleep(EFFECT_FRAME.saturating_sub(began.elapsed()).max(Duration::from_millis(10)));
+            thread::sleep(every.saturating_sub(began.elapsed()).max(Duration::from_millis(10)));
         } else {
             thread::sleep(stats::INTERVAL);
         }
@@ -1324,7 +1368,17 @@ fn draw_screen(
         let mut layout = layout.clone();
         layout.size = size;
         if let Some(effect) = effect {
-            return encode(&dashboard_on_effect(readings, &layout, effect)).map(Arc::new);
+            let stale = cache
+                .effect_widgets
+                .as_ref()
+                .is_none_or(|(widgets, drawn, _)| *widgets != layout.widgets || *drawn != size);
+            if due || stale {
+                cache.effect_widgets = Some((layout.widgets.clone(), size, effect_widgets(readings, &layout)));
+            }
+            let (_, _, widgets) = cache.effect_widgets.as_ref()?;
+            let mut canvas = crate::scene::render(effect, size);
+            compose_onto(&mut canvas, widgets);
+            return encode_rgba(&canvas).map(Arc::new);
         }
         let style = layout.background.style;
         if cache.glow.as_ref().is_none_or(|(drawn, _)| *drawn != style) {
@@ -1339,7 +1393,7 @@ fn draw_screen(
             cache.background = Some((layout.background, backdrop_from(mask, layout.background.color, size)));
         }
         let (_, image) = cache.background.as_ref()?;
-        encode(&dashboard(readings, &layout, image)).map(Arc::new)
+        encode_rgba(&dashboard(readings, &layout, image)).map(Arc::new)
     });
     *screen
         .rendered
@@ -1392,6 +1446,7 @@ impl Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgb;
     use crate::layout::{self, Widget};
 
     const PUMP: Size = Size::new(720.0, 720.0);
@@ -1467,6 +1522,48 @@ mod tests {
         }
     }
 
+    /// Widgets drawn once on a layer and laid over each frame of the effect look as they did drawn
+    /// straight onto it.
+    #[test]
+    fn slow_effects_are_drawn_less_often() {
+        use coolwave_core::effects::{Effect, Params};
+        let at = |effect: Effect, speed: f32| effect_frame(&Params { effect, speed, ..Params::default() });
+        assert_eq!(at(Effect::DualTone, 1.0), EFFECT_FRAME);
+        assert_eq!(at(Effect::DualTone, 3.0), EFFECT_FRAME);
+        assert_eq!(at(Effect::DualTone, 0.75), EFFECT_FRAME.div_f32(0.75));
+        assert_eq!(at(Effect::DualTone, 0.39), EFFECT_FRAME * 2);
+        assert_eq!(at(Effect::Aurora, 0.1), EFFECT_FRAME * 2);
+        assert_eq!(at(Effect::Strobe, 0.1), EFFECT_FRAME);
+    }
+
+    #[test]
+    fn widgets_laid_over_the_effect_look_as_drawn_on_it() {
+        use coolwave_core::effects::Effect;
+        use coolwave_core::engine::{Config, Engine};
+        let mut config = Config { eurux_enabled: false, aura_enabled: false, gpu_enabled: false, gjallar_enabled: false, ..Config::default() };
+        config.params.effect = Effect::RainbowWave;
+        let engine = Engine::start(Vec::new(), config);
+        let frame = engine.effect_view().frame().expect("lights are on");
+        for size in [PUMP, CASE] {
+            let layout = layout::arrange_dashboard(&stats::ALL[..8], Background::default(), size);
+            let readings = sample();
+            let layered = dashboard_on_effect(&readings, &layout, &frame);
+            let mut direct = crate::scene::render(&frame, size);
+            let mut widgets = layout.widgets.clone();
+            for widget in &mut widgets {
+                widget.backdrop |= widget.style != Style::Text;
+            }
+            draw_widgets(&mut direct, &readings, &widgets);
+            let worst = layered
+                .pixels()
+                .zip(direct.pixels())
+                .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+                .max()
+                .expect("pixels");
+            assert!(worst <= 2, "{size:?}: off by up to {worst}");
+        }
+    }
+
     #[test]
     fn a_dashboard_following_the_effect_plays_it_as_the_background() {
         use coolwave_core::effects::Effect;
@@ -1506,7 +1603,7 @@ mod tests {
                 let frame = engine.effect_view().frame().expect("lights are on");
                 let began = Instant::now();
                 let picture = dashboard_on_effect(&sample(), &layout, &frame);
-                let jpeg = encode(&picture).expect("encodes");
+                let jpeg = encode_rgba(&picture).expect("encodes");
                 println!("{name} {}: {:?}, {} bytes", effect.name(), began.elapsed(), jpeg.len());
                 if let Some(folder) = &folder {
                     picture.save(folder.join(format!("{name}-{}.png", effect.name()))).expect("saves");

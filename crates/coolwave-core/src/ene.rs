@@ -72,11 +72,16 @@ impl Ene {
         self.bus.write_byte_data(0x01, v)
     }
 
-    fn write_block(&self, reg: u16, data: &[u8]) -> io::Result<()> {
+    /// `data` from `reg` on, in blocks after a single select (the pointer moves past each block).
+    /// Where block writes fail, byte by byte, each byte selecting its own register.
+    fn write_blocks(&self, reg: u16, data: &[u8]) -> io::Result<()> {
         self.select(reg)?;
-        if self.bus.write_block_data(0x03, data).is_err() {
-            for &b in data {
-                self.bus.write_byte_data(0x01, b)?;
+        for (k, chunk) in data.chunks(BLOCK_BYTES).enumerate() {
+            if self.bus.write_block_data(0x03, chunk).is_err() {
+                for (i, &b) in data.iter().enumerate().skip(k * BLOCK_BYTES) {
+                    self.write_reg(reg + i as u16, b)?;
+                }
+                return Ok(());
             }
         }
         Ok(())
@@ -140,9 +145,11 @@ impl Ene {
         self.write_reg(REG_APPLY, APPLY)
     }
 
-    /// Write direct colors. I2C through the NVIDIA driver costs ~1.8 ms per
-    /// transaction (and busy-waits a CPU core), so only the changed span is sent,
-    /// in 30-byte SMBus blocks (10 LEDs): a full frame is 6 transactions, not 60.
+    /// Write direct colors. I2C through the NVIDIA driver busy-waits a CPU core for the whole
+    /// transfer (measured on AUMA0-E6K5-1113: ~0.13 ms a byte, a register select 0.84 ms, a select
+    /// and a 30-byte block 5.3 ms), so only the changed span is sent, in 30-byte SMBus blocks
+    /// (10 LEDs) after one select: the controller moves its register pointer past each block, so
+    /// the next block follows without one. A full frame is 4 transactions, not 60.
     pub fn set_direct(&mut self, colors: &[Rgb]) -> io::Result<()> {
         let n = colors.len().min(self.led_count);
         if self.last.len() != self.led_count {
@@ -153,9 +160,7 @@ impl Ene {
             return Ok(());
         };
         let bytes: Vec<u8> = colors[first..=last].iter().map(|c| c.to_led()).flat_map(|c| [c.r, c.b, c.g]).collect();
-        for (k, chunk) in bytes.chunks(BLOCK_BYTES).enumerate() {
-            self.write_block(self.direct_reg + (3 * first + k * BLOCK_BYTES) as u16, chunk)?;
-        }
+        self.write_blocks(self.direct_reg + (3 * first) as u16, &bytes)?;
         self.last[first..=last].copy_from_slice(&colors[first..=last]);
         Ok(())
     }
@@ -163,9 +168,7 @@ impl Ene {
     /// Colors used by the hardware animations (30-byte blocks, like direct mode).
     pub fn set_effect_colors(&mut self, colors: &[Rgb]) -> io::Result<()> {
         let bytes: Vec<u8> = colors.iter().take(self.led_count).map(|c| c.to_led()).flat_map(|c| [c.r, c.b, c.g]).collect();
-        for (k, chunk) in bytes.chunks(BLOCK_BYTES).enumerate() {
-            self.write_block(self.effect_reg + (k * BLOCK_BYTES) as u16, chunk)?;
-        }
+        self.write_blocks(self.effect_reg, &bytes)?;
         self.write_reg(REG_APPLY, APPLY)
     }
 
