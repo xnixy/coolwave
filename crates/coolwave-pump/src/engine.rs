@@ -1,7 +1,6 @@
 //! What the app does, without a window: the screen worker that talks to one
-//! screen (the pump's or the case's), the jobs that wait on it, and the state both
-//! front ends show. The WinUI window on Windows and the GTK window on Linux draw
-//! from `Controller`, one per screen.
+//! screen (the pump's or the case's), the jobs that wait on it, and the state the
+//! window shows. Its screen pages (`view`) draw from `Controller`, one per screen.
 
 use crate::firmware;
 use crate::lock;
@@ -182,12 +181,6 @@ impl Controller {
         self.refresh_asus_flag();
         self.sync_stats_panel();
         finished
-    }
-
-    /// Something is still running that the window should check on soon.
-    #[cfg(windows)]
-    pub fn waiting(&self) -> bool {
-        self.pending.is_some() || self.preview_rx.is_some()
     }
 
     fn maybe_resume(&mut self) {

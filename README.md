@@ -67,12 +67,10 @@ lines to the socket itself, for example `echo "state swell" | socat - UNIX-CONNE
 
 ## Windows
 
-Coolwave also builds for Windows 10 and 11. The window there is native WinUI 3, through
-Microsoft's [windows-reactor](https://github.com/microsoft/windows-rs/tree/master/crates/libs/reactor)
-(a patched copy is in `vendor/`, see `vendor/README.md`), in the same look as
-[Blurman](https://github.com/xnixy/blurman). It needs no installer, no admin rights and no extra
-driver: the USB devices are reached through the Windows HID driver, and the graphics card through
-NVAPI, which comes with the NVIDIA driver.
+Coolwave also builds for Windows 10 and 11, with the same GPUI window as on Linux (drawn with
+Direct3D 11) and a tray icon in the notification area. It needs no installer, no admin rights and
+no extra driver: the USB devices are reached through the Windows HID driver, and the graphics card
+through NVAPI, which comes with the NVIDIA driver.
 
 ```powershell
 git clone https://github.com/xnixy/coolwave.git
@@ -80,16 +78,10 @@ cd coolwave
 cargo build --release -p coolwave
 ```
 
-The first build downloads the Windows App Runtime from NuGet and puts its files next to
-`target\release\coolwave.exe`. The app is that folder: the exe does not start without the DLLs,
-`.pri` files and folders beside it, so copy them along if you move it. Quit Armoury Crate and the
-ASUS pump screen program first, since they use the same USB connections. Settings are in
-`%APPDATA%\coolwave\`.
-
-To work on the window without touching any device or the settings file, run it with
-`COOLWAVE_UI_PREVIEW=1`. `COOLWAVE_UI_PAGE` (`lighting`, `cooling`, `pump`, `settings`) opens it
-on a page, and `COOLWAVE_UI_PUMP_TAB` (`show`, `widgets`, `screen`, `settings`) on a pump screen
-tab.
+The app is `target\release\coolwave.exe` alone. Quit Armoury Crate and the ASUS pump screen
+program first, since they use the same USB connections. Settings are in `%APPDATA%\coolwave\`.
+`COOLWAVE_PAGE` (`lighting`, `cooling`, `pump`, `case`, `settings`) opens the window on a page,
+and `COOLWAVE_TAB` (`show`, `widgets`, `screen`, `settings`) on a screen's tab, as on Linux.
 
 What is different from Linux:
 
@@ -134,11 +126,10 @@ cargo test --workspace
 COOLWAVE_DEBUG=1 ./target/release/coolwave          # device status and frame rates
 cargo run --release -p coolwave-core --example showcase   # cycle through effects headless
 cargo check -p coolwave --target x86_64-pc-windows-gnu    # the Windows build, from Linux
-COOLWAVE_UI_PREVIEW=1 cargo run -p coolwave --features egui   # the Windows window on Linux, no devices touched
 ```
 
-Crates: `coolwave-core` (device drivers, effects engine, settings), `coolwave` (the GPUI app on
-Linux, the WinUI app on Windows), `coolwave-gpui` (the Linux window's look, shared with Guesthouse), `coolwave-ui` (the look shared with Blurman),
+Crates: `coolwave-core` (device drivers, effects engine, settings), `coolwave` (the app and its GPUI window,
+on Linux and Windows), `coolwave-gpui` (the window's look, shared with Guesthouse),
 `coolwave-fanctl` (root fan helper), `coolwave-pump` (pump screen, merged from
 [strix-lc-screen](https://github.com/xnixy/strix-lc-screen)). Protocol notes are in the doc
 comments at the top of `crates/coolwave-core/src/{eurux,aura,ene}.rs`.

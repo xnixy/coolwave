@@ -19,11 +19,6 @@ serde_json = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# The screen pages of the window.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 coolwave-gpui = { path = "../coolwave-gpui" }
-
-# The pump screen page of the WinUI window.
-[target.'cfg(windows)'.dependencies]
-coolwave-ui = { path = "../coolwave-ui" }
-rfd = "0.15"
-windows-reactor = { git = "https://github.com/microsoft/windows-rs", rev = "63a5e3d9b9afbd57c382d0a4f5a367f134e9dc25" }

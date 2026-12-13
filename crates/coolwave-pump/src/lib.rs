@@ -28,12 +28,9 @@ mod session;
 mod settings;
 mod stats;
 mod tray;
-#[cfg(target_os = "linux")]
+// The screen pages of the window, in GPUI.
+#[cfg(any(target_os = "linux", windows))]
 mod view;
-#[cfg(windows)]
-mod winui;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use view::{actions, page, Health, PumpCore, PumpTab, PumpUi, With};
-#[cfg(windows)]
-pub use winui::{PumpCore, PumpHandle, PumpInput, PumpPage};

@@ -1,7 +1,9 @@
-//! Linux window frame drawn by the app: a shadow and resize edges around the window, the titlebar's
-//! move and maximize (its buttons are `window_buttons.rs`). Wayland compositors such as GNOME's draw
-//! no frame for a window, and GPUI's `WindowControlArea` is a Windows hit test that does nothing here, so the
-//! window does it all itself, as GPUI's `window_shadow` example does.
+//! The window frame drawn by the app. On Linux: a shadow and resize edges around the window, the
+//! titlebar's move and maximize (its buttons are `window_buttons.rs`). Wayland compositors such as
+//! GNOME's draw no frame for a window, and GPUI's `WindowControlArea` is a Windows hit test that
+//! does nothing there, so the window does it all itself, as GPUI's `window_shadow` example does.
+//! On Windows the system keeps the frame, its shadow and round corners; the titlebar only marks
+//! where it can be dragged, and Windows moves, snaps and maximizes the window from there.
 
 use crate::theme::Palette;
 use gpui::{
@@ -15,7 +17,8 @@ pub(crate) const INSET: f32 = 10.0;
 const RADIUS: f32 = 12.0;
 
 /// Makes a titlebar area move the window on a drag, maximize it on a double click, and open the
-/// compositor's window menu on a right click.
+/// window menu on a right click.
+#[cfg(not(windows))]
 pub fn drag_to_move(area: Div) -> Div {
     area.on_mouse_down(MouseButton::Left, |event, window, _| {
         if event.click_count >= 2 {
@@ -25,6 +28,13 @@ pub fn drag_to_move(area: Div) -> Div {
         }
     })
     .on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
+}
+
+/// Makes a titlebar area the window's caption, which Windows drags, snaps, maximizes on a double
+/// click and opens the window menu on with a right click.
+#[cfg(windows)]
+pub fn drag_to_move(area: Div) -> Div {
+    area.window_control_area(gpui::WindowControlArea::Drag)
 }
 
 /// Round corners for a floating window; square when maximized or tiled to an edge, or when the

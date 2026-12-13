@@ -1,4 +1,4 @@
-//! The screen pages of Coolwave's window on Linux, drawn with GPUI: what a screen shows (Show),
+//! The screen pages of Coolwave's window, drawn with GPUI: what a screen shows (Show),
 //! the widget editor (Widgets), the screen's own settings and firmware (Screen), and how the app
 //! treats it (Settings). The window owns the sidebar and titlebar; this draws the page under them.
 //!

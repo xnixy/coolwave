@@ -9,34 +9,31 @@ coolwave-pump = { version = "0.1.0", path = "../coolwave-pump" }
 serde_json = "1"
 toml = "1.1.8"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# The window, the same on Linux and Windows.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 coolwave-gpui = { path = "../coolwave-gpui" }
-# The asks from the tray and the control socket reach GPUI's loop over an async channel.
+# The asks from the tray (and on Linux the control socket) reach GPUI's loop over an async channel.
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 # `malloc_trim`: the window's memory goes back to the system when it closes.
 libc = "0.2"
 ksni = { version = "0.3.7", features = ["blocking"] }
 
-# The Windows window: native WinUI 3 through Microsoft's windows-reactor, pinned to a windows-rs
-# commit (the crates.io release lacks the tray icon, reopenable windows and the window handle).
+# Windows: start at sign-in (the Run key), one Coolwave at a time, the tray icon, and a message box
+# when the window can't open.
 [target.'cfg(windows)'.dependencies]
-coolwave-ui = { version = "0.1.0", path = "../coolwave-ui" }
-serde = { version = "1.0.229", features = ["derive"] }
-windows-reactor = { git = "https://github.com/microsoft/windows-rs", rev = "63a5e3d9b9afbd57c382d0a4f5a367f134e9dc25" }
-# A hidden window, so other threads (a second launch, the pump worker) reach the WinUI thread.
-windows-window = { git = "https://github.com/microsoft/windows-rs", rev = "63a5e3d9b9afbd57c382d0a4f5a367f134e9dc25" }
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
-# Copies the Windows App Runtime next to coolwave.exe, so the WinUI window needs nothing
-# installed. The first build downloads it from NuGet.
-windows-reactor-setup = { git = "https://github.com/microsoft/windows-rs", rev = "63a5e3d9b9afbd57c382d0a4f5a367f134e9dc25" }

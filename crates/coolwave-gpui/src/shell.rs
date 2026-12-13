@@ -50,11 +50,22 @@ fn side_buttons(side: &[WindowButton], chrome: &Chrome, p: &Palette) -> Option<D
     if side.is_empty() {
         return None;
     }
+    // Linux: the buttons act on a click. Windows: they are the window's own caption buttons to its
+    // hit test, so Windows presses them, and maximize opens Snap Layouts on hover.
+    #[cfg(not(windows))]
     let hook = |button: WindowButton, el: gpui::Stateful<Div>| {
         el.on_click(move |_, window, _| match button {
             WindowButton::Minimize => window.minimize_window(),
             WindowButton::Maximize => window.zoom_window(),
             WindowButton::Close => window.remove_window(),
+        })
+    };
+    #[cfg(windows)]
+    let hook = |button: WindowButton, el: gpui::Stateful<Div>| {
+        el.window_control_area(match button {
+            WindowButton::Minimize => gpui::WindowControlArea::Min,
+            WindowButton::Maximize => gpui::WindowControlArea::Max,
+            WindowButton::Close => gpui::WindowControlArea::Close,
         })
     };
     Some(window_buttons(side, chrome.maximized, p, &hook))

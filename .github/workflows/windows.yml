@@ -1,8 +1,6 @@
 name: Windows build
 
-# Every push and pull request builds and tests the Windows app. Nothing is published: the window
-# needs the Windows App Runtime files the build stages beside coolwave.exe, so the exe alone would
-# not start.
+# Every push and pull request builds and tests the Windows app. Nothing is published.
 
 on:
   push:
